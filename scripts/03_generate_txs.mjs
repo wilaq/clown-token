@@ -153,14 +153,23 @@ async function main() {
   log(`done: ${logged} successful txs logged to out/tx_log.ndjson`);
 
   // Also dump known accounts so step 4/5 can balance-check by principal.
-  const accountsSnapshot = accounts.map((a) => ({
-    principal: a.principal.toText(),
-    last_known_balance: a.balance.toString(),
-  }));
+  // Include the minter (which holds residual supply after seeding mints) so the
+  // balance-only migration in step 5a captures total supply, not just holders.
+  const minterBalance = await minterActor.icrc1_balance_of({
+    owner: minter.getPrincipal(),
+    subaccount: [],
+  });
+  const accountsSnapshot = [
+    { principal: minter.getPrincipal().toText(), last_known_balance: minterBalance.toString() },
+    ...accounts.map((a) => ({
+      principal: a.principal.toText(),
+      last_known_balance: a.balance.toString(),
+    })),
+  ];
   await import("node:fs/promises").then((m) =>
     m.writeFile("out/accounts.json", JSON.stringify(accountsSnapshot, null, 2)),
   );
-  log(`-> out/accounts.json (${accountsSnapshot.length} principals)`);
+  log(`-> out/accounts.json (${accountsSnapshot.length} principals, includes minter)`);
 }
 
 async function snapshotState(actor, stateLog, canisterId, atTxIdx) {
