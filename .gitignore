@@ -17,3 +17,14 @@ node_modules/
 dist/
 
 Cargo.lock
+
+# migration test suite
+out/
+vendor/canisters.tar
+vendor/icrc1-ledger-official.wasm.gz
+vendor/icrc1-ledger-official.wasm
+vendor/ledger.did
+vendor/dfinity-ic/
+# Keep patched build artifacts in git for reproducibility:
+#   vendor/icrc1-ledger-patched.wasm.gz
+#   vendor/ledger-patched.did

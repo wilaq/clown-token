@@ -1,0 +1,25 @@
+{
+  "name": "clown-migration-test-suite",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "description": "Local test suite for migrating the CLOWN ICRC-1 ledger to a modern rust ICRC-3 ledger.",
+  "scripts": {
+    "generate": "node scripts/03_generate_txs.mjs",
+    "snapshot": "node scripts/04_snapshot_txs.mjs",
+    "diff": "node scripts/04b_diff_snapshot.mjs",
+    "migrate:balances": "node scripts/05a_migrate_balances.mjs",
+    "migrate:inject": "node scripts/05c2_migrate_inject.mjs",
+    "verify": "node scripts/06_verify.mjs"
+  },
+  "dependencies": {
+    "@dfinity/agent": "^2.1.3",
+    "@dfinity/candid": "^2.1.3",
+    "@dfinity/identity": "^2.1.3",
+    "@dfinity/identity-secp256k1": "^2.1.3",
+    "@dfinity/principal": "^2.1.3"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

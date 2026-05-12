@@ -11,7 +11,7 @@ import SB "mo:StableBuffer/StableBuffer";
 import ICRC1 "..";
 import Archive "Archive";
 
-shared ({ caller = _owner }) actor class Token(
+shared ({ caller = _owner }) persistent actor class Token(
     init_args : ICRC1.TokenInitArgs
 ) : async ICRC1.FullInterface {
 

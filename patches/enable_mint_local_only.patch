@@ -1,0 +1,85 @@
+diff --git a/src/ICRC1/Canisters/Token.mo b/src/ICRC1/Canisters/Token.mo
+index 3ba65b4..7db5787 100644
+--- a/src/ICRC1/Canisters/Token.mo
++++ b/src/ICRC1/Canisters/Token.mo
+@@ -11,7 +11,7 @@ import SB "mo:StableBuffer/StableBuffer";
+ import ICRC1 "..";
+ import Archive "Archive";
+ 
+-shared ({ caller = _owner }) actor class Token(
++shared ({ caller = _owner }) persistent actor class Token(
+     init_args : ICRC1.TokenInitArgs
+ ) : async ICRC1.FullInterface {
+ 
+@@ -69,12 +69,9 @@ shared ({ caller = _owner }) actor class Token(
+     };
+ 
+     public shared ({ caller }) func mint(args : ICRC1.Mint) : async ICRC1.TransferResult {
+-        return #Err(
+-            #GenericError {
+-                error_code = 401;
+-                message = "Unauthorized: Minting is not allowed.";
+-            }
+-        );
++        // LOCAL-TEST-ONLY: mint is enabled so the test suite can seed test identities.
++        // DO NOT MERGE this patch to main or deploy this build to mainnet.
++        await* ICRC1.mint(token, args, caller);
+     };
+ 
+     public shared ({ caller }) func burn(args : ICRC1.BurnArgs) : async ICRC1.TransferResult {
+diff --git a/src/ICRC1/Transfer.mo b/src/ICRC1/Transfer.mo
+index 5e7266c..845e1ba 100644
+--- a/src/ICRC1/Transfer.mo
++++ b/src/ICRC1/Transfer.mo
+@@ -229,12 +229,8 @@ module {
+             };
+ 
+             case (#mint) {
+-                return #err(
+-                    #GenericError({
+-                        error_code = 0;
+-                        message = "Minting not allowed";
+-                    })
+-                );
++                // LOCAL-TEST-ONLY: allow mint requests from the minting account.
++                // DO NOT MERGE this patch to main or deploy this build to mainnet.
+             };
+             case (#burn) {
+                 if (tx_req.to == token._minting_account and tx_req.amount < token._min_burn_amount) {
+diff --git a/src/ICRC1/lib.mo b/src/ICRC1/lib.mo
+index d8e533d..31a63c0 100644
+--- a/src/ICRC1/lib.mo
++++ b/src/ICRC1/lib.mo
+@@ -444,12 +444,26 @@ module {
+ 
+     /// Helper function to mint tokens with minimum args
+     public func mint(token : T.TokenData, args : T.Mint, caller : Principal) : async* T.TransferResult {
+-        return #Err(
+-            #GenericError {
+-                error_code = 401;
+-                message = "Unauthorized: Minting not allowed.";
+-            }
+-        );
++        // LOCAL-TEST-ONLY: mint is enabled by routing the request through `transfer`.
++        // DO NOT MERGE this patch to main or deploy this build to mainnet.
++        let caller_account = { owner = caller; subaccount = null : ?T.Subaccount };
++        if (caller_account != token._minting_account) {
++            return #Err(
++                #GenericError {
++                    error_code = 401;
++                    message = "Unauthorized: only the minting account may mint.";
++                }
++            );
++        };
++        let tx_args : T.TransferArgs = {
++            from_subaccount = null;
++            to = args.to;
++            amount = args.amount;
++            fee = null;
++            memo = args.memo;
++            created_at_time = args.created_at_time;
++        };
++        await* transfer(token, tx_args, caller);
+     };
+ 
+     /// Helper function to burn tokens with minimum args

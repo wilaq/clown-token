@@ -1,4 +1,58 @@
-.PHONY: test docs actor-test
+.PHONY: test docs actor-test \
+        migration-deps migration-fetch migration-verify-hash \
+        migration-deploy migration-generate migration-snapshot migration-diff \
+        migration-balances migration-build-patched migration-inject migration-verify \
+        migration-test migration-clean
+
+# ---------- migration test suite ----------
+# Run the local end-to-end test that reproduces the 2000-index drift and
+# verifies migration into a modern ICRC-3 rust ledger.
+# Output lands in ./out/. See README_MIGRATION.md for details.
+
+migration-deps:
+	npm install
+	dfx cache install
+	mops install
+
+migration-fetch:
+	bash scripts/00_fetch_rust_ledger.sh
+
+migration-verify-hash:
+	bash scripts/01_verify_deployed_hash.sh
+
+migration-deploy:
+	bash scripts/02_deploy_local.sh
+
+migration-generate:
+	node scripts/03_generate_txs.mjs
+
+migration-snapshot:
+	node scripts/04_snapshot_txs.mjs
+
+migration-diff:
+	node scripts/04b_diff_snapshot.mjs
+
+migration-balances: migration-fetch
+	node scripts/05a_migrate_balances.mjs
+
+migration-build-patched:
+	bash scripts/05c1_build_patched.sh
+
+migration-inject:
+	node scripts/05c2_migrate_inject.mjs
+
+migration-verify:
+	node scripts/06_verify.mjs
+
+# Full Path-A flow (no rust patch required). Reproduces drift then migrates balance-only.
+migration-test: migration-deps migration-fetch migration-deploy migration-generate \
+                migration-snapshot migration-diff migration-balances migration-verify
+
+migration-clean:
+	rm -rf out/* .dfx
+	@echo "out/ and .dfx/ cleared. Token.mo mint-enable patch is NOT reverted; do that manually if you intend to commit."
+
+
 
 dfx-cache-install: 
 	dfx cache install
