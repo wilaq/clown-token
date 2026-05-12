@@ -1,17 +1,8 @@
 diff --git a/src/ICRC1/Canisters/Token.mo b/src/ICRC1/Canisters/Token.mo
-index 3ba65b4..7db5787 100644
+index 98a01a0..28ef03b 100644
 --- a/src/ICRC1/Canisters/Token.mo
 +++ b/src/ICRC1/Canisters/Token.mo
-@@ -11,7 +11,7 @@ import SB "mo:StableBuffer/StableBuffer";
- import ICRC1 "..";
- import Archive "Archive";
- 
--shared ({ caller = _owner }) actor class Token(
-+shared ({ caller = _owner }) persistent actor class Token(
-     init_args : ICRC1.TokenInitArgs
- ) : async ICRC1.FullInterface {
- 
-@@ -69,12 +69,9 @@ shared ({ caller = _owner }) actor class Token(
+@@ -70,12 +70,9 @@ shared ({ caller = _owner }) persistent actor class Token(
      };
  
      public shared ({ caller }) func mint(args : ICRC1.Mint) : async ICRC1.TransferResult {
