@@ -1,22 +1,36 @@
 # CLOWN ledger migration — local test suite
 
-Local-replica test rig that:
-1. Reproduces the "2000 index drift" archive failure on the existing motoko ledger.
-2. Migrates the resulting state into a modern ICRC-3 rust ledger via two paths.
-3. Verifies post-migration balances and (for Path C) preserved tx history.
+Local-replica test rig: snapshot the existing motoko CLOWN ledger's per-account balances and reinstall the canister with a fresh dfinity rust `ic-icrc1-ledger` seeded via `initial_balances`. The new ledger is ICRC-1 / ICRC-2 / ICRC-3 compliant.
 
-The deployed CLOWN ledger is at canister `iwv6l-6iaaa-aaaal-ajjjq-cai`. **This suite never touches mainnet.**
+The deployed CLOWN ledger is at mainnet canister `iwv6l-6iaaa-aaaal-ajjjq-cai`. **This suite never touches mainnet.**
 
-See [the design plan](../.claude/plans/had-this-convo-with-lucky-fog.md) for full context.
+## What the flow does
+
+1. **Deploy a local CLOWN ledger** with the mainnet source (mint patched on a local-only branch).
+2. **Generate transactions** to produce a realistic ledger state: mints to N holders, then random transfers among them.
+3. **Snapshot balances** by reading `icrc1_balance_of` for every known principal.
+4. **Migrate**: deploy the official dfinity rust icrc-ledger with `initial_balances` derived from the snapshot.
+5. **Verify**: per-principal balance and total-supply checks against the migrated ledger.
+
+No tx history is preserved — the new ledger starts at block 0 with one synthetic mint per snapshot entry. That matches Tirex's "Option A" production playbook.
+
+## Test profiles
+
+| Profile | Cycles | N txs | N holders | Wall time | When to use |
+|---|---|---|---|---|---|
+| **smoke** (`make migration-test`) | 800 B | 30 | 5 | <1 min | Pipeline validation |
+| **drift** (`make migration-test-drift`) | 800 B | 3000 | 10 | ~5 min | Reproduce the archive-spawn cycle-starvation symptom |
+| **scale** (`make migration-test-scale`) | 10 T | 100 000 | 10 010 | ~30-60 min | Production-realistic scale |
+
+All three use the same scripts; only env vars differ.
 
 ## Prereqs
 
 ```
-dfx                 (see "Toolchain matrix" below — version selection matters)
+dfx                 (0.30.2 — see toolchain note below)
 mops                (Motoko package manager)
 node                (>= 20)
-gh                  (authenticated; needed for downloads from dfinity/ic)
-rust + wasm32-unknown-unknown target   (only if you want Path C)
+gh                  (authenticated; needed for fetching the rust ledger wasm)
 ```
 
 One-shot setup:
@@ -24,118 +38,113 @@ One-shot setup:
 make migration-deps
 ```
 
-## Toolchain matrix (important)
-
-This branch is set up for **modern dfx (0.30.2)** with the following baseline changes from the mainnet-deploy toolchain (already committed):
-
-- `mops.toml`: `base = "0.13.0"` (mainnet deploy was on `0.9.8`)
-- `dfx.json`: `"dfx": "0.30.2"` (mainnet deploy was on `0.16.1`)
-- `Archive.mo`: actor class declared `persistent`; `original_canister_id` declared `transient`
-- `Token.mo`: actor class declared `persistent`
-
-These are minimal annotation changes required by moc 0.16's stricter `transient` / `persistent` rules. They are semantically equivalent to the deployed wasm — the test harness's drift behavior is the same.
-
-**Consequence:** `scripts/01_verify_deployed_hash.sh` will report MISMATCH against mainnet. That's expected and noted in the script's output; the hash check is informational.
-
-If you specifically need byte-for-byte mainnet equivalence, see `git revert` of this branch's baseline commit and look at older `ledger-suite-icrc-*` releases that pre-date `ic0.cost_create_canister` (the management-canister API that dfx 0.16's replica doesn't support).
-
-## Two migration paths
-
-| Path | What it preserves | Effort | Status |
-|---|---|---|---|
-| **A** — balance-only via official rust ledger | final balances per holder | ~ ready | scripted end-to-end |
-| **C** — paginated `import_blocks` via *patched* rust ledger | operations, indices, timestamps; **not** original block hashes | 2–3 dev-days of rust work + adapter | scaffolded; rust patch is a TODO (see `patches/BUILD.md`) |
-
-Path B (replay against the official rust ledger) was dropped — Path C strictly dominates it.
-
-## Run the Path-A end-to-end test
+## Quick start
 
 ```
 make migration-test
 ```
 
-That target runs, in order:
-1. `make migration-deps` — `npm install`, `dfx cache install`, `mops install`
-2. `make migration-fetch` — download dfinity rust ledger wasm + did into `vendor/`
-3. `make migration-deploy` — apply the local mint-enable patch to `Token.mo`, deploy CLOWN locally with 300B cycles (low, to trigger the drift)
-4. `make migration-generate` — generate 10k random transfers
-5. `make migration-snapshot` — walk the ledger and any archives, dump to `out/snapshot.ndjson`
-6. `make migration-diff` — compare against `out/tx_log.ndjson`; assert drift was reproduced
-7. `make migration-balances` — derive final balances from the snapshot, deploy `icrc3-official` with `initial_balances`
-8. `make migration-verify` — `icrc1_balance_of` per principal on both ledgers; report mismatches
-
-Output you should care about:
-- `out/04_diff.json` — has `drift_reproduced: true` when the test reproduces the prod symptom
-- `out/verify_report.json` — has `paths.official.balance_match: true` when Path A passes
-- `out/state_log.ndjson` — time series of `get_total_tx` vs `get_archive_stored_txs`; the gap shows the drift
-
-## Run Path C (full tx history)
-
-Path C requires hand-authoring a Rust patch against the dfinity icrc-ledger that adds:
-- An admin-only `import_blocks(vec EncodedBlock) -> Result<u64, String>` endpoint.
-- An `import_mode` flag in `InitArgs` so the ledger boots in a draining state.
-- A `finalize_import()` endpoint to flip to live.
-
-The full design is in [patches/BUILD.md](patches/BUILD.md). When the patch lands at `patches/icrc1-ledger-import-blocks.patch`:
-
+On a clean run you should see:
 ```
-make migration-build-patched   # sparse-checkout dfinity/ic, apply patch, build wasm
-make migration-inject          # deploy patched ledger; paginate import; finalize
-make migration-verify          # compares both Path A and Path C ledgers
+[official] PASS balance_match=true supply_match=true mismatches=0
 ```
 
-You'll also need to flesh out `scripts/lib/block_codec.mjs` — it converts a motoko `T.Transaction` (from `snapshot.ndjson`) into the rust ledger's `EncodedBlock` (CBOR per the ICRC-1 representation-independent hash spec).
+## Files written to `out/`
 
-## Important: the local mint-enable patch
+| File | Written by | Contents |
+|---|---|---|
+| `deploy_state.json` | 02 | Local CLOWN canister id, cycles, supply at deploy |
+| `tx_log.ndjson` | 03 | One line per successful tx (mint or transfer) |
+| `tx_errors.ndjson` | 03 | One line per failed call (InsufficientFunds, etc.) |
+| `state_log.ndjson` | 03 | Ledger state snapshots taken at intervals during generation |
+| `accounts.json` | 03 | Every principal we know about (test ids + random in-process holders + minter) |
+| `balance_snapshot.ndjson` | 04 | One line per non-zero holder: `{ owner, subaccount, balance }` |
+| `04_summary.json` | 04 | Source canister id, minting_account, supply, sanity_supply_match |
+| `init_icrc3.txt` | 05 | Candid init args used to install the rust ledger |
+| `05_summary.json` | 05 | New canister id, holders seeded, install_supply_match |
+| `verify_report.json` | 06 | balance_match, supply_match, mismatches list |
 
-`scripts/02_deploy_local.sh` applies `patches/enable_mint_local_only.patch` to `src/ICRC1/Canisters/Token.mo`. This re-enables the public `mint` function so the test generator can seed test identities. **This patch must NOT be merged to `main` or deployed to mainnet.** Revert before committing:
+## Toolchain matrix
+
+This branch is set up for **dfx 0.30.2** with these baseline differences from the mainnet-deploy toolchain:
+
+- `mops.toml`: `base = "0.13.0"` (mainnet deploy was on `0.9.8`)
+- `dfx.json`: `"dfx": "0.30.2"` (mainnet deploy was on `0.16.1`)
+- `Archive.mo` / `Token.mo`: actor classes declared `persistent`; `Archive.mo`'s `original_canister_id` is `transient`; `Token.mo`'s `icrc1_args` is `transient`
+
+These are minimal moc-0.16 annotation requirements, semantically equivalent to the deployed wasm.
+
+`scripts/01_verify_deployed_hash.sh` will report MISMATCH against mainnet because of the toolchain bump. Expected; the script is informational. Skip it during the standard test flow.
+
+## The local mint-enable patch
+
+`scripts/02_deploy_local.sh` applies `patches/enable_mint_local_only.patch` to `src/ICRC1/{Canisters/Token.mo, Transfer.mo, lib.mo}`. This re-enables the public `mint` function so the test generator can seed test identities (mainnet CLOWN's mint is disabled).
+
+**The patch must NOT be merged to main or deployed to mainnet.** Revert before committing:
 
 ```
-git checkout src/ICRC1/Canisters/Token.mo
+git checkout src/ICRC1/
 ```
+
+## Principal enumeration — production caveat
+
+ICRC-1/3 have no "list all holders" endpoint. The test rig uses `out/accounts.json` (written by `scripts/03_generate_txs.mjs`) — convenient locally but a non-starter for a real migration since you don't know all real holders ahead of time. Production options:
+
+1. **Walk tx history** of the source ledger (`get_transactions` paginated + archive chain), extract every `from`/`to` ever seen. Slow at scale, no source-ledger changes.
+2. **Patch the source ledger** to expose a read-only `list_accounts` query, upgrade, snapshot, then reinstall with the rust ledger. This is Tirex's Option A step 3.
+
+Neither is implemented here. Both are straightforward follow-ups when the team commits to a production migration.
+
+## `initial_balances` size limit
+
+There is no hardcoded cap in the rust ledger — the bound is IC's install_code message size, ~2 MiB.
+
+- Per balance entry (no subaccount): ~40-50 B encoded → ~50 000 holders max
+- Per entry (with subaccount): ~70-80 B → ~25 000 holders max
+
+For >25 000 holders, deploy with empty `initial_balances` and post-init `icrc1_transfer` from the minting account in batches (treated as mints by the rust ledger). Not implemented here; ~1 sec replica time per ~500-transfer batch.
 
 ## Tunables
 
-Env vars on the relevant make / script invocations:
+Env vars consumed by the scripts (all have sensible defaults per profile):
 
-| Var | Default | Notes |
+| Var | Default (smoke) | Notes |
 |---|---|---|
-| `WITH_CYCLES` | `300000000000` | Initial cycles for the local icrc1 canister. Lower → drift more reliable |
-| `N_TXS` | `10000` | How many random transfers to generate |
-| `FRESH_DST_PROB` | `0.3` | Fraction of transfers whose destination is a brand-new principal |
-| `CHECK_EVERY` | `50` | Snapshot ledger state every N successful txs |
+| `WITH_CYCLES` | `800_000_000_000` | Initial cycles for the local icrc1 canister. Drift needs ≤ archive-spawn threshold. |
+| `N_TXS` | `30` | Number of generated transactions (smoke) |
+| `N_HOLDERS_SEED` | `5` | dfx-identity holders (alice, bob, …) |
+| `N_RANDOM_HOLDERS` | `0` | Additional in-process random Ed25519 identities |
+| `IN_FLIGHT` | `50` | Bounded-concurrency pool size (queries: 100) |
+| `PROGRESS_EVERY` | `~N_TXS/100` | Stdout progress log cadence |
+| `CHECK_EVERY` | `~N_TXS/50` | Ledger state snapshot cadence into `state_log.ndjson` |
 | `FEE` | `50000` | Transfer fee |
-| `RELEASE` | `release-2026-05-07_04-27-base` | dfinity/ic release tag for the rust ledger wasm |
-| `CHUNK` | `1000` | Blocks per `import_blocks` call (≤1MB ingress limit) |
+| `MINT_PER_HOLDER` | `10000000000000` | Initial mint per seeded holder |
+| `RELEASE` | `ledger-suite-icrc-2026-03-09` | dfinity/ic release tag for the rust ledger |
 
 ## Cleanup
 
 ```
 make migration-clean    # wipes out/ and .dfx/
-git checkout src/ICRC1/Canisters/Token.mo   # revert the mint-enable patch
+git checkout src/ICRC1/ # revert the local-only mint patch
 dfx stop
 ```
 
-## Files
+## File layout
 
 ```
 scripts/
-  00_fetch_rust_ledger.sh        download official rust icrc-ledger
-  01_verify_deployed_hash.sh     compare local build to mainnet module hash
-  02_deploy_local.sh             deploy CLOWN locally, low cycles
-  03_generate_txs.mjs            generate 10k random transfers
-  04_snapshot_txs.mjs            walk ledger + archives, dump to ndjson
-  04b_diff_snapshot.mjs          diff snapshot vs tx_log, detect drift
-  05a_migrate_balances.mjs       Path A: balance-only seed
-  05c1_build_patched.sh          Path C: build patched rust ledger
-  05c2_migrate_inject.mjs        Path C: paginated import_blocks + finalize
-  06_verify.mjs                  per-principal balance verification
-  lib/agent.mjs                  shared @dfinity/agent setup
-  lib/idl_clown.mjs              IDL for the existing motoko ledger
-  lib/io.mjs                     ndjson helpers
-  lib/block_codec.mjs            (stub) Motoko Transaction → rust EncodedBlock
+  00_fetch_rust_ledger.sh        download official rust icrc-ledger from dfinity/ic releases
+  01_verify_deployed_hash.sh     compare local build hash to mainnet (informational)
+  02_deploy_local.sh             deploy CLOWN locally, applies mint patch
+  03_generate_txs.mjs            generate mints + random transfers
+  04_snapshot_balances.mjs       enumerate principals, query balances
+  05_migrate.mjs                 reinstall icrc3-official with initial_balances seed
+  06_verify.mjs                  per-principal verification
+  lib/
+    agent.mjs                    shared @dfinity/agent setup
+    idl_clown.mjs                IDL for the motoko CLOWN ledger
+    io.mjs                       ndjson helpers
+    pool.mjs                     bounded-concurrency executor
 patches/
-  enable_mint_local_only.patch   local-test-only Token.mo mint re-enable
-  icrc1-ledger-import-blocks.patch    (to author) rust ledger fork
-  BUILD.md                       design spec + manual build instructions
+  enable_mint_local_only.patch   local-test-only Token.mo / lib.mo / Transfer.mo mint re-enable
 ```

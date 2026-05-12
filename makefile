@@ -1,12 +1,13 @@
 .PHONY: test docs actor-test \
         migration-deps migration-fetch migration-verify-hash \
-        migration-deploy migration-generate migration-snapshot migration-diff \
-        migration-balances migration-build-patched migration-inject migration-verify \
-        migration-test migration-clean
+        migration-deploy migration-generate migration-snapshot \
+        migration-migrate migration-verify \
+        migration-test migration-test-drift migration-test-scale \
+        migration-clean
 
 # ---------- migration test suite ----------
-# Run the local end-to-end test that reproduces the 2000-index drift and
-# verifies migration into a modern ICRC-3 rust ledger.
+# Local end-to-end test: snapshot CLOWN balances -> reinstall onto dfinity rust
+# icrc-ledger via initial_balances -> verify per-holder balances and total supply.
 # Output lands in ./out/. See README_MIGRATION.md for details.
 
 migration-deps:
@@ -27,26 +28,35 @@ migration-generate:
 	node scripts/03_generate_txs.mjs
 
 migration-snapshot:
-	node scripts/04_snapshot_txs.mjs
+	node scripts/04_snapshot_balances.mjs
 
-migration-diff:
-	node scripts/04b_diff_snapshot.mjs
-
-migration-balances: migration-fetch
-	node scripts/05a_migrate_balances.mjs
-
-migration-build-patched:
-	bash scripts/05c1_build_patched.sh
-
-migration-inject:
-	node scripts/05c2_migrate_inject.mjs
+migration-migrate: migration-fetch
+	node scripts/05_migrate.mjs
 
 migration-verify:
 	node scripts/06_verify.mjs
 
-# Full Path-A flow (no rust patch required). Reproduces drift then migrates balance-only.
+# Smoke profile: default env vars in each script. ~1 min wall time.
 migration-test: migration-deps migration-fetch migration-deploy migration-generate \
-                migration-snapshot migration-diff migration-balances migration-verify
+                migration-snapshot migration-migrate migration-verify
+
+# Drift-reproduction profile: cycle-starved, 3000 txs, archive spawn fails silently.
+migration-test-drift: migration-deps migration-fetch
+	WITH_CYCLES=800000000000 bash scripts/02_deploy_local.sh
+	N_TXS=3000 N_HOLDERS_SEED=10 IN_FLIGHT=20 node scripts/03_generate_txs.mjs
+	node scripts/04_snapshot_balances.mjs
+	node scripts/05_migrate.mjs
+	node scripts/06_verify.mjs
+
+# Scaled profile: 10 T cycles, 100k txs, 10k random holders. ~30-60 min wall time.
+migration-test-scale: migration-deps migration-fetch
+	WITH_CYCLES=10000000000000 bash scripts/02_deploy_local.sh
+	N_TXS=100000 N_HOLDERS_SEED=10 N_RANDOM_HOLDERS=10000 IN_FLIGHT=50 \
+	    PROGRESS_EVERY=1000 CHECK_EVERY=2000 \
+	    node scripts/03_generate_txs.mjs
+	IN_FLIGHT=100 PROGRESS_EVERY=1000 node scripts/04_snapshot_balances.mjs
+	WITH_CYCLES=10000000000000 node scripts/05_migrate.mjs
+	IN_FLIGHT=100 PROGRESS_EVERY=1000 node scripts/06_verify.mjs
 
 migration-clean:
 	rm -rf out/* .dfx

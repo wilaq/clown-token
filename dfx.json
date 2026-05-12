@@ -22,11 +22,6 @@
 			"type": "custom",
 			"wasm": "vendor/icrc1-ledger-official.wasm.gz",
 			"candid": "vendor/ledger.did"
-		},
-		"icrc3-patched": {
-			"type": "custom",
-			"wasm": "vendor/icrc1-ledger-patched.wasm.gz",
-			"candid": "vendor/ledger-patched.did"
 		}
 	},
 	"defaults": {

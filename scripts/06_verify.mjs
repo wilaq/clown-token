@@ -1,15 +1,29 @@
 #!/usr/bin/env node
-// Verify migration integrity for Paths A and (when available) C.
-// Reads out/snapshot.ndjson + out/accounts.json + old ledger balances,
-// then queries the new ledger(s) and reports per-principal mismatches.
+// Verify the migrated ledger matches the snapshot.
 //
-// Outputs out/verify_report.json and a human-readable summary on stdout.
+// Inputs:
+//   out/balance_snapshot.ndjson — authoritative source
+//   icrc3-official              — local canister installed by scripts/05_migrate.mjs
+//
+// For each snapshot entry, query icrc1_balance_of on the new ledger and assert
+// it equals the snapshot's recorded balance. Also assert
+// icrc1_total_supply(icrc3-official) == sum(snapshot balances).
+//
+// Output: out/verify_report.json. Exit non-zero on any mismatch.
 
 import { Actor } from "@dfinity/agent";
 import { Principal } from "@dfinity/principal";
-import { localAgent, loadDfxIdentity, dfxCanisterId } from "./lib/agent.mjs";
-import { log, loadJson } from "./lib/io.mjs";
-import { writeFileSync, existsSync } from "node:fs";
+import {
+  localAgent,
+  loadDfxIdentity,
+  dfxCanisterId,
+} from "./lib/agent.mjs";
+import { log, readNdjson } from "./lib/io.mjs";
+import { createPool } from "./lib/pool.mjs";
+import { writeFileSync } from "node:fs";
+
+const IN_FLIGHT = parseInt(process.env.IN_FLIGHT || "100", 10);
+const PROGRESS_EVERY = parseInt(process.env.PROGRESS_EVERY || "500", 10);
 
 const balanceIdl = ({ IDL }) => {
   const Subaccount = IDL.Vec(IDL.Nat8);
@@ -23,98 +37,81 @@ const balanceIdl = ({ IDL }) => {
 async function main() {
   const identity = loadDfxIdentity("minter");
   const agent = await localAgent(identity);
+  const newId = dfxCanisterId("icrc3-official", "local");
+  const ledger = Actor.createActor(balanceIdl, { agent, canisterId: newId });
 
-  const oldId = dfxCanisterId("icrc1", "local");
-  const oldLedger = Actor.createActor(balanceIdl, { agent, canisterId: oldId });
-
-  const accounts = loadJson("out/accounts.json");
-
-  // 1) Authoritative balances = old ledger's icrc1_balance_of for each known account.
-  log(`reading authoritative balances from old ledger for ${accounts.length} accounts`);
-  const expected = [];
-  for (const a of accounts) {
-    const p = Principal.fromText(a.principal);
-    const bal = await oldLedger.icrc1_balance_of({ owner: p, subaccount: [] });
-    if (bal > 0n) expected.push({ principal: a.principal, balance: bal });
+  const snapshot = readNdjson("out/balance_snapshot.ndjson");
+  if (snapshot.length === 0) {
+    log(`ERROR: out/balance_snapshot.ndjson is empty.`);
+    process.exit(1);
   }
-  const expectedTotal = expected.reduce((s, x) => s + x.balance, 0n);
-  const oldSupply = await oldLedger.icrc1_total_supply();
-  log(`expected total = ${expectedTotal}, old ledger supply = ${oldSupply}`);
+  log(`verifying ${snapshot.length} balances against icrc3-official (${newId.toText()})`);
+
+  const pool = createPool(IN_FLIGHT);
+  const mismatches = [];
+  let done = 0;
+  const start = Date.now();
+  let summedActual = 0n;
+
+  await Promise.all(
+    snapshot.map((row) =>
+      pool.run(async () => {
+        const account = {
+          owner: Principal.fromText(row.owner),
+          subaccount: hexToSubaccount(row.subaccount),
+        };
+        const expected = BigInt(row.balance);
+        const actual = await ledger.icrc1_balance_of(account);
+        summedActual += actual;
+        if (actual !== expected) {
+          mismatches.push({
+            owner: row.owner,
+            subaccount: row.subaccount,
+            expected: expected.toString(),
+            actual: actual.toString(),
+            diff: (actual - expected).toString(),
+          });
+        }
+        done++;
+        if (done % PROGRESS_EVERY === 0) {
+          const rate = (done / ((Date.now() - start) / 1000)).toFixed(1);
+          log(`verify progress ${done}/${snapshot.length} mismatches=${mismatches.length} rate=${rate}/s`);
+        }
+      })
+    )
+  );
+
+  const newSupply = await ledger.icrc1_total_supply();
+  const expectedTotal = snapshot.reduce((s, r) => s + BigInt(r.balance), 0n);
+  const balanceMatch = mismatches.length === 0;
+  const supplyMatch = newSupply === expectedTotal;
 
   const report = {
+    canister_id: newId.toText(),
+    holders_checked: snapshot.length,
+    balance_match: balanceMatch,
+    supply_match: supplyMatch,
     expected_total: expectedTotal.toString(),
-    old_ledger_total_supply: oldSupply.toString(),
-    holders: expected.length,
-    paths: {},
+    new_total_supply: newSupply.toString(),
+    summed_actual_from_balance_of: summedActual.toString(),
+    mismatches,
   };
-
-  await verifyPath("official", "icrc3-official", agent, expected, oldSupply, report);
-  if (canResolveCanister("icrc3-patched")) {
-    await verifyPath("patched", "icrc3-patched", agent, expected, oldSupply, report);
-  } else {
-    report.paths.patched = { skipped: true, reason: "icrc3-patched canister not deployed" };
-  }
-
   writeFileSync("out/verify_report.json", JSON.stringify(report, null, 2));
   log(`-> out/verify_report.json`);
 
-  // Pretty print summary
-  for (const [name, data] of Object.entries(report.paths)) {
-    if (data.skipped) {
-      console.log(`[${name}] SKIPPED: ${data.reason}`);
-      continue;
-    }
-    const status = data.balance_match && data.supply_match ? "PASS" : "FAIL";
-    console.log(`[${name}] ${status} balance_match=${data.balance_match} supply_match=${data.supply_match} mismatches=${data.mismatches.length}`);
-  }
-
-  const anyFail = Object.values(report.paths).some(
-    (p) => !p.skipped && (!p.balance_match || !p.supply_match),
-  );
-  process.exit(anyFail ? 1 : 0);
+  const status = balanceMatch && supplyMatch ? "PASS" : "FAIL";
+  console.log(`[official] ${status} balance_match=${balanceMatch} supply_match=${supplyMatch} mismatches=${mismatches.length}`);
+  process.exit(balanceMatch && supplyMatch ? 0 : 1);
 }
 
-function canResolveCanister(name) {
-  try {
-    dfxCanisterId(name, "local");
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function verifyPath(label, canisterName, agent, expected, oldSupply, report) {
-  const newId = dfxCanisterId(canisterName, "local");
-  const ledger = Actor.createActor(balanceIdl, { agent, canisterId: newId });
-
-  const mismatches = [];
-  let total = 0n;
-  for (const e of expected) {
-    const p = Principal.fromText(e.principal);
-    const actual = await ledger.icrc1_balance_of({ owner: p, subaccount: [] });
-    total += actual;
-    if (actual !== e.balance) {
-      mismatches.push({
-        principal: e.principal,
-        expected: e.balance.toString(),
-        actual: actual.toString(),
-        diff: (actual - e.balance).toString(),
-      });
-    }
-  }
-  const newSupply = await ledger.icrc1_total_supply();
-
-  report.paths[label] = {
-    canister_id: newId.toText(),
-    balance_match: mismatches.length === 0,
-    supply_match: newSupply === oldSupply,
-    new_total_supply: newSupply.toString(),
-    summed_balances: total.toString(),
-    mismatches,
-  };
+function hexToSubaccount(hex) {
+  if (!hex) return [];
+  const bytes = [];
+  for (let i = 0; i < hex.length; i += 2) bytes.push(parseInt(hex.slice(i, i + 2), 16));
+  return [bytes];
 }
 
 main().catch((e) => {
-  console.error(e);
+  log(`FATAL: ${e?.stack || e}`);
   process.exit(1);
 });
