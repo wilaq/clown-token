@@ -50,12 +50,12 @@ migration-test-drift: migration-deps migration-fetch
 
 # Scaled profile: 10 T cycles, 100k txs, 10k random holders. ~30-60 min wall time.
 migration-test-scale: migration-deps migration-fetch
-	WITH_CYCLES=10000000000000 bash scripts/02_deploy_local.sh
+	WITH_CYCLES=80000000000000 bash scripts/02_deploy_local.sh
 	N_TXS=100000 N_HOLDERS_SEED=10 N_RANDOM_HOLDERS=10000 IN_FLIGHT=50 \
 	    PROGRESS_EVERY=1000 CHECK_EVERY=2000 \
 	    node scripts/03_generate_txs.mjs
 	IN_FLIGHT=100 PROGRESS_EVERY=1000 node scripts/04_snapshot_balances.mjs
-	WITH_CYCLES=10000000000000 node scripts/05_migrate.mjs
+	WITH_CYCLES=80000000000000 node scripts/05_migrate.mjs
 	IN_FLIGHT=100 PROGRESS_EVERY=1000 node scripts/06_verify.mjs
 
 migration-clean:
