@@ -16,13 +16,23 @@ No tx history is preserved — the new ledger starts at block 0 with one synthet
 
 ## Test profiles
 
-| Profile | Cycles | N txs | N holders | Wall time | When to use |
-|---|---|---|---|---|---|
-| **smoke** (`make migration-test`) | 800 B | 30 | 5 | <1 min | Pipeline validation |
-| **drift** (`make migration-test-drift`) | 800 B | 3000 | 10 | ~5 min | Reproduce the archive-spawn cycle-starvation symptom |
-| **scale** (`make migration-test-scale`) | 10 T | 100 000 | 10 010 | ~30-60 min | Production-realistic scale |
+| Profile | Cycles | N txs | N holders | Drift? | Wall time | When to use |
+|---|---|---|---|---|---|---|
+| **smoke** (`make migration-test`) | 800 B | 30 | 5 | no | <1 min | Pipeline validation |
+| **realistic** (`make migration-test-realistic`) | 50 T | 3 000 attempts | 2 510 | **yes** | ~3-4 min | Reproduce mainnet drift; prove migration is robust against it |
+| **drift** (`make migration-test-drift`) | 800 B | 3000 | 10 | partial | ~5 min | Cycle-starvation flavor of drift (canister runs out, not archive fee) |
+| **scale** (`make migration-test-scale`) | 80 T | 100 000 | 10 010 | no | ~30-60 min | Production-realistic scale, no drift (assumes archive-cycle fix) |
 
-All three use the same scripts; only env vars differ.
+All four use the same scripts; only env vars differ. The realistic profile additionally applies `patches/mainnet_archive_cycles_drift.patch` to revert `lib.mo`'s archive-spawn cycle constant from the committed 1 T (the upgrade recommendation) back to the original 200 B (matches the deployed mainnet wasm). The patch is reverted automatically at the end of the run.
+
+### What the realistic profile actually proves
+
+The mainnet CLOWN ledger has been in perpetual drift since the IC's `create_canister` fee outgrew the hardcoded 200 B constant. Despite that:
+- `icrc1_balance_of` returns the correct authoritative balance for every account (state mutations commit before the failed archive `await`).
+- `icrc1_total_supply` matches `sum(icrc1_balance_of(holders))`.
+- A migration that *snapshots balances* and *seeds them into a fresh ICRC-3 ledger via `initial_balances`* preserves every user's holdings perfectly, without needing to recover the stranded tx history.
+
+The realistic test reproduces this end-to-end in ~3 minutes on a local replica.
 
 ## Prereqs
 

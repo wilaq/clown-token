@@ -3,7 +3,7 @@
         migration-deploy migration-generate migration-snapshot \
         migration-migrate migration-verify \
         migration-test migration-test-drift migration-test-scale \
-        migration-clean
+        migration-test-realistic migration-clean
 
 # ---------- migration test suite ----------
 # Local end-to-end test: snapshot CLOWN balances -> reinstall onto dfinity rust
@@ -48,7 +48,9 @@ migration-test-drift: migration-deps migration-fetch
 	node scripts/05_migrate.mjs
 	node scripts/06_verify.mjs
 
-# Scaled profile: 10 T cycles, 100k txs, 10k random holders. ~30-60 min wall time.
+# Scaled profile: 80 T cycles, 100k txs, 10k random holders. ~30-60 min wall time.
+# Uses the committed 1T archive-cycle constant (drift is suppressed). For the
+# mainnet-faithful drift behavior, use `migration-test-realistic` instead.
 migration-test-scale: migration-deps migration-fetch
 	WITH_CYCLES=80000000000000 bash scripts/02_deploy_local.sh
 	N_TXS=100000 N_HOLDERS_SEED=10 N_RANDOM_HOLDERS=10000 IN_FLIGHT=50 \
@@ -57,6 +59,27 @@ migration-test-scale: migration-deps migration-fetch
 	IN_FLIGHT=100 PROGRESS_EVERY=1000 node scripts/04_snapshot_balances.mjs
 	WITH_CYCLES=80000000000000 node scripts/05_migrate.mjs
 	IN_FLIGHT=100 PROGRESS_EVERY=1000 node scripts/06_verify.mjs
+
+# Mainnet-faithful drift profile: reverts the lib.mo archive-cycle constant to
+# the original 200B (matches the deployed CLOWN ledger), then deploys with
+# 50T cycles and 3000 mint attempts. Drift triggers around tx 2000 — buffer
+# grows past that with stranded txs, archive never spawns. Snapshot reads
+# authoritative `icrc1_balance_of` regardless. Migration seeds the rust ledger
+# with initial_balances. Verify proves the new ledger's per-holder balances
+# match the drifted source exactly. ~3-4 min wall time.
+#
+# Restores lib.mo at the end so the working tree returns to the committed
+# 1T-constant state regardless of whether the test passes.
+migration-test-realistic: migration-deps migration-fetch
+	patch -p1 < patches/mainnet_archive_cycles_drift.patch
+	@trap "git checkout src/ICRC1/lib.mo" EXIT; \
+	    WITH_CYCLES=50000000000000 bash scripts/02_deploy_local.sh && \
+	    N_TXS=3000 N_HOLDERS_SEED=10 N_RANDOM_HOLDERS=2500 IN_FLIGHT=50 \
+	        PROGRESS_EVERY=200 CHECK_EVERY=500 \
+	        node scripts/03_generate_txs.mjs || echo "(generate ended; drift errors are expected)"; \
+	    IN_FLIGHT=100 PROGRESS_EVERY=200 node scripts/04_snapshot_balances.mjs && \
+	    WITH_CYCLES=10000000000000 node scripts/05_migrate.mjs && \
+	    IN_FLIGHT=100 PROGRESS_EVERY=200 node scripts/06_verify.mjs
 
 migration-clean:
 	rm -rf out/* .dfx

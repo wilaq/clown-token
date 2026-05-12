@@ -1,0 +1,24 @@
+--- a/src/ICRC1/lib.mo
++++ b/src/ICRC1/lib.mo
+@@ -558,10 +558,7 @@ module {
+         let { archive; transactions } = token;
+
+         if (archive.stored_txs == 0) {
+-            // IC's create_canister fee was 100B when this constant was set; it's
+-            // 500B as of 2026 (IC0406 rejects below that). 1T covers the fee plus
+-            // the archive's working set.
+-            EC.add(1_000_000_000_000);
++            EC.add(200_000_000_000);
+             archive.canister := await Archive.Archive();
+         };
+
+@@ -590,8 +587,7 @@ module {
+
+         let res1 = await oldCanister.set_last_tx(old_last_tx);
+
+-        // Same fee bump as the first archive spawn above; see comment there.
+-        EC.add(1_000_000_000_000);
++        EC.add(200_000_000_000);
+         let newCanister = await Archive.Archive();
+
+         let res2 = await oldCanister.set_next_archive(newCanister);
