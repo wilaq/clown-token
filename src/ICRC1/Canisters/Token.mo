@@ -15,7 +15,8 @@ shared ({ caller = _owner }) persistent actor class Token(
     init_args : ICRC1.TokenInitArgs
 ) : async ICRC1.FullInterface {
 
-    let icrc1_args : ICRC1.InitArgs = {
+    // Init-only: consumed by ICRC1.init below, never referenced again.
+    transient let icrc1_args : ICRC1.InitArgs = {
         init_args with minting_account = Option.get(
             init_args.minting_account,
             {
