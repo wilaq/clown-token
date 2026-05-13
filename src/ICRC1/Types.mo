@@ -243,7 +243,11 @@ module {
         min_burn_amount : Balance;
 
         /// optional settings for the icrc1 canister
-        advanced_settings: ?AdvancedSettings
+        advanced_settings: ?AdvancedSettings;
+
+        /// Principal authorized to call set_readonly / list_balances during
+        /// migration. If null, those endpoints are inaccessible.
+        migration_controller : ?Principal;
     };
 
     /// [InitArgs](#type.InitArgs) with optional fields for initializing a token canister
@@ -261,6 +265,9 @@ module {
         minting_account : ?Account;
 
         advanced_settings: ?AdvancedSettings;
+
+        /// optional; see InitArgs.migration_controller
+        migration_controller : ?Principal;
     };
 
     /// Additional settings for the [InitArgs](#type.InitArgs) type during initialization of an icrc1 token canister
@@ -336,6 +343,15 @@ module {
 
         /// The record that stores the details to the archive canister and number of transactions stored in it
         archive : ArchiveData;
+
+        /// When true, all mutating endpoints (transfer, mint, burn, set_*)
+        /// reject with TemporarilyUnavailable. Toggled by the migration
+        /// controller for atomic balance snapshots prior to ledger reinstall.
+        var _readonly : Bool;
+
+        /// Principal authorized to call set_readonly / list_balances. Stored
+        /// at init from InitArgs.migration_controller and never modified.
+        var _migration_controller : ?Principal;
     };
 
     // Rosetta API

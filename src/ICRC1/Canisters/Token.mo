@@ -3,6 +3,8 @@ import Iter "mo:base/Iter";
 import Option "mo:base/Option";
 import Time "mo:base/Time";
 import Nat "mo:base/Nat";
+import Principal "mo:base/Principal";
+import Result "mo:base/Result";
 
 import ExperimentalCycles "mo:base/ExperimentalCycles";
 
@@ -141,4 +143,67 @@ shared ({ caller = _owner }) actor class Token(
         let accepted = ExperimentalCycles.accept(amount);
         assert (accepted == amount);
     };
+
+    // On SNS-driven upgrade, accept the new `migration_controller` if the
+    // upgrade args supplied one. A null value leaves the existing value
+    // unchanged so accidental upgrades without args don't disable the
+    // migration endpoints. On first install this hook is a no-op because
+    // ICRC1.init already populated `_migration_controller` from init_args.
+    system func postupgrade() {
+        switch (init_args.migration_controller) {
+            case (?p) { ICRC1.set_migration_controller(token, ?p) };
+            case (null) {};
+        };
+    };
+
+    // ---------- migration endpoints ----------
+    //
+    // These three endpoints are intended for an SNS-controlled migration
+    // orchestrator canister. They are gated on `migration_controller`
+    // (a principal stored at init time). Without that principal set, the
+    // endpoints are inaccessible.
+
+    private func is_migration_controller(caller : Principal) : Bool {
+        switch (ICRC1.migration_controller(token)) {
+            case (?p) Principal.equal(p, caller);
+            case (null) false;
+        };
+    };
+
+    /// Toggle the read-only gate. While read-only, all `icrc1_transfer`,
+    /// `mint`, and `burn` calls reject with `TemporarilyUnavailable`.
+    public shared ({ caller }) func set_readonly(value : Bool) : async Result.Result<(), Text> {
+        if (not is_migration_controller(caller)) {
+            return #err("Unauthorized: only the migration controller may call set_readonly");
+        };
+        ICRC1.set_readonly(token, value);
+        #ok();
+    };
+
+    /// True iff the ledger is rejecting mutating calls.
+    public shared query func is_readonly() : async Bool {
+        ICRC1.is_readonly(token);
+    };
+
+    /// Paginated balance dump for migration snapshotting. Caller must match
+    /// the configured migration_controller; otherwise an empty page is
+    /// returned (queries cannot trap meaningfully, so this is the cleanest
+    /// way to signal "no access" in candid).
+    public shared query ({ caller }) func list_balances(
+        start : Nat,
+        limit : Nat,
+    ) : async [(ICRC1.Account, ICRC1.Balance)] {
+        if (not is_migration_controller(caller)) {
+            return [];
+        };
+        ICRC1.list_balances(token, start, limit);
+    };
+
+    /// Public read of the configured migration controller principal so the
+    /// SNS / DAO can verify the upgrade-time argument.
+    public shared query func get_migration_controller() : async ?Principal {
+        ICRC1.migration_controller(token);
+    };
+
+    // ---------- end migration endpoints ----------
 };
