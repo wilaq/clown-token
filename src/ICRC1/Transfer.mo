@@ -153,6 +153,12 @@ module {
         tx_req : T.TransactionRequest,
     ) : Result.Result<(), T.TransferError> {
 
+        // Migration read-only gate: reject any mutating call while the
+        // migration controller has frozen the ledger for a balance snapshot.
+        if (token._readonly) {
+            return #err(#TemporarilyUnavailable);
+        };
+
         if (tx_req.from == tx_req.to) {
             return #err(
                 #GenericError({
