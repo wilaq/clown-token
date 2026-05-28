@@ -25,21 +25,14 @@ shared ({ caller = _owner }) actor class Token(
                 subaccount = null;
             },
         );
-        migration_exporters = Option.get(init_args.migration_exporters, []);
     };
 
     stable let token = ICRC1.init(icrc1_args);
 
     // Migration control state — top-level stable vars (NOT inside `token`) so
-    // that an SNS upgrade adding them is upgrade-safe (top-level stable vars
-    // with initializers get their default when a prior version lacked them).
+    // that an SNS upgrade adding them is upgrade-safe.
     stable var _migration_readonly : Bool = false;
     stable var _migration_controller : ?Principal = init_args.migration_controller;
-    /// Principals additionally authorized to call list_balances / count_balances
-    /// (audit / cross-check). They CANNOT call set_readonly. Set at install
-    /// time by SNS proposal #1; updated on subsequent upgrades that supply a
-    /// non-null `migration_exporters` field.
-    stable var _migration_exporters : [Principal] = Option.get(init_args.migration_exporters, []);
 
     /// Functions for the ICRC1 token standard
     public shared query func icrc1_name() : async Text {
@@ -164,26 +157,37 @@ shared ({ caller = _owner }) actor class Token(
     // migration endpoints. On first install this hook is a no-op because
     // ICRC1.init already populated `_migration_controller` from init_args.
     system func postupgrade() {
-        // On an SNS-driven upgrade, accept a new migration_controller / list of
-        // migration_exporters from the upgrade args. A null value for either
-        // leaves the existing value unchanged so an accidental upgrade without
-        // args doesn't disable the endpoints. The read-only flag persists
-        // across upgrades untouched.
+        // On an SNS-driven upgrade, accept a new migration_controller from the
+        // upgrade args. A null value leaves the existing value unchanged so an
+        // accidental upgrade without args doesn't disable the endpoints. The
+        // read-only flag persists across upgrades untouched.
         switch (init_args.migration_controller) {
             case (?p) { _migration_controller := ?p };
-            case (null) {};
-        };
-        switch (init_args.migration_exporters) {
-            case (?xs) { _migration_exporters := xs };
             case (null) {};
         };
     };
 
     // ---------- migration endpoints ----------
     //
-    // Gated on the top-level `_migration_controller` principal for set_readonly,
-    // and `is_export_authorized` (controller OR any exporter) for list_balances
-    // / count_balances. With everything unset, the endpoints return empty / 0.
+    // Reads (list_balances, count_balances) are PUBLIC — anyone can pull the
+    // balance set. set_readonly is restricted to a fixed, auditable set of
+    // principals defined below.
+
+    /// Audit-friendly: the set of principals that may pause the ledger
+    /// (set_readonly). Voters reading the source see exactly who can flip
+    /// the read-only flag:
+    ///
+    /// - LAUNCH_PRINCIPAL: the launch identity. Operational pause for
+    ///   immediate incident response.
+    /// - EXTRA_PAUSE_PRINCIPAL: an additional trusted operational principal.
+    /// - Any current controller (Principal.isController): typically the SNS
+    ///   root + SNS governance; pause via SNS proposal. Tracks controllers
+    ///   dynamically, so if the SNS rotates them no upgrade is needed.
+    /// - _migration_controller: an upgrade-arg-supplied principal (the
+    ///   orchestrator). Lets it call set_readonly(true) as part of the
+    ///   on-chain migration.
+    private let LAUNCH_PRINCIPAL = Principal.fromText("odoge-dr36c-i3lls-orjen-eapnp-now2f-dj63m-3bdcd-nztox-5gvzy-sqe");
+    private let EXTRA_PAUSE_PRINCIPAL = Principal.fromText("p2hgp-sncny-sb7r3-tczaj-aawx7-6ry3s-gzgtm-c5zqd-tb2ie-qnznp-yqe");
 
     private func is_migration_controller(caller : Principal) : Bool {
         switch (_migration_controller) {
@@ -192,20 +196,20 @@ shared ({ caller = _owner }) actor class Token(
         };
     };
 
-    /// Controller OR any audit exporter. Used to gate read-only export.
-    private func is_export_authorized(caller : Principal) : Bool {
-        if (is_migration_controller(caller)) return true;
-        for (p in _migration_exporters.vals()) {
-            if (Principal.equal(p, caller)) { return true };
-        };
-        false;
+    private func is_pause_authorized(caller : Principal) : Bool {
+        Principal.equal(caller, LAUNCH_PRINCIPAL)
+        or Principal.equal(caller, EXTRA_PAUSE_PRINCIPAL)
+        or Principal.isController(caller)
+        or is_migration_controller(caller);
     };
 
     /// Toggle the read-only gate. While read-only, `icrc1_transfer` and `burn`
     /// reject with `TemporarilyUnavailable` (mint is already disabled).
+    /// Auth: caller must be in the hardcoded pause-authorized set
+    /// (see `is_pause_authorized` above).
     public shared ({ caller }) func set_readonly(value : Bool) : async Result.Result<(), Text> {
-        if (not is_migration_controller(caller)) {
-            return #err("Unauthorized: only the migration controller may call set_readonly");
+        if (not is_pause_authorized(caller)) {
+            return #err("Unauthorized: caller is not in the pause-authorized set (launch / SNS / orchestrator / extra-pause)");
         };
         _migration_readonly := value;
         #ok();
@@ -216,27 +220,21 @@ shared ({ caller = _owner }) actor class Token(
         _migration_readonly;
     };
 
-    /// Paginated balance export for migration snapshotting / audit. Caller must
-    /// be the migration_controller or in migration_exporters; otherwise an
-    /// empty page is returned (queries cannot trap meaningfully). Server
-    /// clamps `limit` to MAX_PAGE_ROWS (5000) regardless of caller value —
-    /// keeps a single page well under the IC reply ceiling. Use `next_offset`
-    /// to drive pagination (None = done); use `total` to size + progress-report.
-    public shared query ({ caller }) func list_balances(
+    /// PUBLIC paginated balance export — anyone can pull (mainnet ledger
+    /// balances are already enumerable via tx history). Server clamps `limit`
+    /// to MAX_PAGE_ROWS (5000) regardless of caller value, keeping a single
+    /// page well under the IC reply ceiling. Use `next_offset` to drive
+    /// pagination (None = done); use `total` to size + progress-report.
+    public shared query func list_balances(
         start : Nat,
         limit : Nat,
     ) : async ICRC1.ListBalancesPage {
-        if (not is_export_authorized(caller)) {
-            return { entries = []; total = 0; next_offset = null };
-        };
         ICRC1.list_balances(token, start, limit);
     };
 
-    /// O(n) count of accounts with `balance > 0` — what list_balances would
-    /// yield in total. Same export-authorized gate as list_balances. Lets
-    /// SNS voters see "this proposal will export N holders" before voting.
-    public shared query ({ caller }) func count_balances() : async Nat {
-        if (not is_export_authorized(caller)) { return 0 };
+    /// PUBLIC O(n) count of accounts with `balance > 0`. One-call holder
+    /// visibility — anyone can read.
+    public shared query func count_balances() : async Nat {
         ICRC1.count_balances(token);
     };
 
@@ -246,10 +244,19 @@ shared ({ caller = _owner }) actor class Token(
         _migration_controller;
     };
 
-    /// Public read of the configured audit exporters. Lets SNS voters verify
-    /// the upgrade-time argument before approving proposal #1.
-    public shared query func get_migration_exporters() : async [Principal] {
-        _migration_exporters;
+    /// Public read of the HARDCODED pause-authorized principals so voters /
+    /// users can verify the on-chain set matches what they read in the source.
+    /// Note: anyone passing `Principal.isController(caller)` is also allowed
+    /// (queried from the IC at call time, not stored here), and
+    /// `_migration_controller` if set via upgrade args.
+    public shared query func get_pause_authorized() : async {
+        hardcoded : [Principal];
+        migration_controller : ?Principal;
+    } {
+        {
+            hardcoded = [LAUNCH_PRINCIPAL, EXTRA_PAUSE_PRINCIPAL];
+            migration_controller = _migration_controller;
+        };
     };
 
     // ---------- end migration endpoints ----------

@@ -257,15 +257,11 @@ module {
         /// optional settings for the icrc1 canister
         advanced_settings: ?AdvancedSettings;
 
-        /// Principal authorized to call set_readonly / list_balances during
-        /// migration. If null, those endpoints are inaccessible.
+        /// Principal additionally authorized to call set_readonly during
+        /// migration, on top of the hardcoded pause-authorized set in
+        /// Token.mo. If null, only the hardcoded set can pause.
+        /// list_balances / count_balances are public regardless.
         migration_controller : ?Principal;
-
-        /// Principals additionally authorized to call list_balances /
-        /// count_balances (audit / cross-check before migration). They CANNOT
-        /// call set_readonly. Empty list = only the migration_controller can
-        /// export.
-        migration_exporters : [Principal];
     };
 
     /// [InitArgs](#type.InitArgs) with optional fields for initializing a token canister
@@ -286,9 +282,6 @@ module {
 
         /// optional; see InitArgs.migration_controller
         migration_controller : ?Principal;
-
-        /// optional; see InitArgs.migration_exporters. `null` ⇒ empty list.
-        migration_exporters : ?[Principal];
     };
 
     /// Additional settings for the [InitArgs](#type.InitArgs) type during initialization of an icrc1 token canister
