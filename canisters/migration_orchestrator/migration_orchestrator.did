@@ -14,17 +14,33 @@ type InitArgs = record {
   // Number of (account, balance) rows per `list_balances` call.
   // Default 5000 if you pass None.
   page_size : opt nat32;
+  // Safety ceiling on the assembled single-shot install arg (bytes). If the
+  // encoded init (wasm + balances) would exceed this, Installing hard-fails
+  // with guidance rather than silently over-stuffing the message. Default
+  // 1_800_000 (just under the ~2 MiB inter-canister message limit).
+  max_install_arg_bytes : opt nat64;
   // The Init record for the target ledger, with `initial_balances = vec {}`.
-  // At Install time we splice the snapshot in.
+  // At Install time we splice the snapshot in. NOTE: `minting_account` here
+  // is the FINAL minting account of the new ledger — default to a blackhole
+  // principal to keep mint neutralized (the rust ledger lets `minting_account`
+  // mint, unlike the motoko ledger which hard-disables it). It is NOT
+  // changeable after install (rust UpgradeArgs has no minting_account field),
+  // so it must be correct at install time.
   target_init_template : TargetInitTemplate;
+  // OPTIONAL extra authorized principal (e.g. the SNS governance canister id)
+  // accepted in addition to the canister's own controllers. Lets auth work
+  // even where self `canister_status` is restricted.
+  expected_controller : opt principal;
   // The gzipped wasm of the dfinity rust icrc-ledger. Embedded directly in
   // the orchestrator's init args so the SNS proposal can audit exactly
   // which wasm bytes will be installed.
   target_wasm_module : blob;
-  // Sanity checkpoint: the orchestrator refuses to proceed if the
-  // snapshot sum disagrees with this value. Set by the deployer from
-  // `icrc1_total_supply` immediately before scheduling the migration.
-  expected_total_supply : nat;
+  // OPTIONAL operator checkpoint. If `Some`, the orchestrator hard-fails
+  // unless the snapshot sum equals this exact value — catches "supply changed
+  // since the human inspected it". Capture it right before execution, never
+  // stale. If `None`, the checkpoint is skipped (the summed-vs-live-supply
+  // invariant below is always enforced regardless).
+  expected_total_supply : opt nat;
   // The motoko CLOWN ledger we're migrating from.
   source_canister_id : principal;
 };
@@ -66,13 +82,13 @@ service : (InitArgs) -> {
   // Emergency: re-enable writes on the source ledger. Only callable before
   // Installing (after install_code, the old wasm is gone and "abort" is moot).
   abort_and_restore_source : () -> (Result);
-  // Run every phase in sequence. Resumes from the last successful checkpoint
-  // (e.g. if Snapshotting was interrupted mid-way, calling execute_all again
-  // will continue from the saved offset). Halts on Failed.
+  // Drive the state machine to a terminal phase. Dispatches by current phase
+  // each iteration (so it resumes correctly after a partial run and loops the
+  // bounded snapshot until the export completes). Halts on Done or Failed.
   execute_all : () -> (Result_1);
-  // Idempotent per-phase advance. Calling repeatedly walks the state machine
-  // one step at a time. Useful for the test harness and for human-paced
-  // migrations where each phase wants explicit operator confirmation.
+  // Idempotent per-phase advance — one step per call. Useful for human-paced
+  // migrations where each phase wants explicit operator confirmation, and for
+  // driving the bounded snapshot from off-chain.
   execute_phase : () -> (Result_2);
   // Returns the current snapshot in pages. Useful for off-canister inspection
   // after Snapshotting completes and before Installing — operator can spot-check

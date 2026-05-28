@@ -16,6 +16,7 @@
 
 import { Actor } from "@dfinity/agent";
 import { IDL } from "@dfinity/candid";
+import { Principal } from "@dfinity/principal";
 import { idlFactory as clownIdl } from "./lib/idl_clown.mjs";
 import {
   localAgent,
@@ -25,6 +26,22 @@ import {
 import { log } from "./lib/io.mjs";
 import { execSync } from "node:child_process";
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
+
+// The principal that created (and controls) the orchestrator — the active dfx
+// identity. Must match what 07_execute_migration.mjs calls with.
+function dfxControllerPrincipal() {
+  return Principal.fromText(execSync("dfx identity get-principal", { encoding: "utf8" }).trim());
+}
+
+// Map a motoko icrc1_metadata Value variant to the rust MetadataValue variant.
+// Candid-decoded variants arrive as { Text: "..."} / { Nat: 1n } / etc.
+function mapMetadataValue(v) {
+  if ("Text" in v) return { Text: v.Text };
+  if ("Nat" in v) return { Nat: v.Nat };
+  if ("Int" in v) return { Int: v.Int };
+  if ("Blob" in v) return { Blob: v.Blob };
+  throw new Error(`unknown metadata value variant: ${JSON.stringify(Object.keys(v))}`);
+}
 
 const FEE = process.env.FEE || "50000";
 const TOKEN_SYMBOL = process.env.TOKEN_SYMBOL || "CLOWN";
@@ -45,19 +62,52 @@ async function main() {
   const minter = loadDfxIdentity("minter");
   const sourceCanisterId = dfxCanisterId("icrc1", "local");
 
-  // Query the source ledger for live state.
+  // Query the source ledger for its live, authoritative parameters. (D2) We
+  // capture symbol/name/fee/decimals and metadata FROM THE SOURCE rather than
+  // hardcoding, so the migrated ledger can't silently differ.
   const agent = await localAgent(minter);
   const source = Actor.createActor(clownIdl, { agent, canisterId: sourceCanisterId });
   const expectedSupply = await source.icrc1_total_supply();
-  const mintingAccountOpt = await source.icrc1_minting_account();
-  if (mintingAccountOpt.length === 0) {
-    log(`ERROR: source ledger reports no minting_account`);
-    process.exit(2);
+  const srcSymbol = process.env.TOKEN_SYMBOL || (await source.icrc1_symbol());
+  const srcName = process.env.TOKEN_NAME || (await source.icrc1_name());
+  const srcFee = process.env.FEE ? BigInt(process.env.FEE) : await source.icrc1_fee();
+  const srcDecimals = process.env.DECIMALS ? parseInt(process.env.DECIMALS, 10) : (await source.icrc1_decimals());
+  const srcMetadata = await source.icrc1_metadata();
+
+  // (D1) Forward only the non-standard / logo metadata entries; the rust init
+  // sets icrc1:name|symbol|decimals|fee from its dedicated fields, so re-passing
+  // them in metadata would be redundant. The logo is the key thing to preserve.
+  const STANDARD_KEYS = new Set(["icrc1:name", "icrc1:symbol", "icrc1:decimals", "icrc1:fee"]);
+  const fwdMetadata = [];
+  let logoFound = false;
+  for (const [k, v] of srcMetadata) {
+    if (STANDARD_KEYS.has(k)) continue;
+    if (k === "icrc1:logo") logoFound = true;
+    // v is a candid Value variant: {Text}/{Nat}/{Int}/{Blob}. Map to MetadataValue.
+    fwdMetadata.push([k, mapMetadataValue(v)]);
   }
-  const sourceMinting = mintingAccountOpt[0];
+  log(`source params: symbol=${srcSymbol} name="${srcName}" fee=${srcFee} decimals=${srcDecimals} logo=${logoFound}`);
+
+  // (D3) The new ledger's minting account. Default to a blackhole principal so
+  // mint stays neutralized (the rust ledger lets minting_account mint, unlike
+  // the motoko ledger; and minting_account is NOT changeable after install).
+  // Override with NEW_MINTING_ACCOUNT only if the DAO deliberately wants mint.
+  const BLACKHOLE = process.env.NEW_MINTING_ACCOUNT || "e3mmv-5qaaa-aaaah-aadma-cai";
+  const newMintingOwner = Principal.fromText(BLACKHOLE);
+  log(`new ledger minting_account: ${BLACKHOLE} ${process.env.NEW_MINTING_ACCOUNT ? "(override)" : "(blackhole default — mint neutralized)"}`);
+
+  // (A1) Operator checkpoint. Optional. Arm it (capture live supply) only when
+  // this script runs immediately before execute, after all traffic; otherwise
+  // leave it None and rely on the always-on summed==live-supply hard gate.
+  const armCheckpoint = process.env.ARM_CHECKPOINT === "1";
+  const expectedTotalSupply = armCheckpoint ? [expectedSupply] : [];
+
+  // (E1) Authorize the current dfx identity (the one that created the
+  // orchestrator) as an explicit controller, in addition to canister_status.
+  const expectedController = [dfxControllerPrincipal()];
+
   log(`source: ${sourceCanisterId.toText()}`);
-  log(`source minting_account: ${sourceMinting.owner.toText()}`);
-  log(`source icrc1_total_supply: ${expectedSupply}`);
+  log(`source icrc1_total_supply: ${expectedSupply} (checkpoint armed: ${armCheckpoint})`);
 
   // Build the orchestrator's InitArgs (Candid value).
   const wasmBytes = new Uint8Array(readFileSync(wasmPath));
@@ -65,14 +115,14 @@ async function main() {
     source_canister_id: sourceCanisterId,
     target_wasm_module: wasmBytes,
     target_init_template: {
-      minting_account: { owner: sourceMinting.owner, subaccount: sourceMinting.subaccount },
+      minting_account: { owner: newMintingOwner, subaccount: [] },
       fee_collector_account: [],
-      transfer_fee: BigInt(FEE),
-      decimals: [DECIMALS],
+      transfer_fee: srcFee,
+      decimals: [srcDecimals],
       max_memo_length: [256],
-      token_symbol: TOKEN_SYMBOL,
-      token_name: TOKEN_NAME,
-      metadata: [],
+      token_symbol: srcSymbol,
+      token_name: srcName,
+      metadata: fwdMetadata,
       feature_flags: [{ icrc2: true }],
       archive_options: {
         num_blocks_to_archive: BigInt(TRIGGER_THRESHOLD),
@@ -82,12 +132,14 @@ async function main() {
         max_message_size_bytes: [2_000_000n],
         cycles_for_archive_creation: [BigInt(ARCHIVE_CYCLES)],
         node_max_memory_size_bytes: [3_221_225_472n],
-        controller_id: sourceMinting.owner,
+        controller_id: newMintingOwner,
       },
       index_principal: [],
     },
-    expected_total_supply: expectedSupply,
+    expected_total_supply: expectedTotalSupply,
+    expected_controller: expectedController,
     page_size: [PAGE_SIZE],
+    max_install_arg_bytes: [],
   };
 
   // Define the orchestrator's InitArgs IDL inline so we can encode it.
@@ -128,8 +180,10 @@ async function main() {
       source_canister_id: IDL.Principal,
       target_wasm_module: IDL.Vec(IDL.Nat8),
       target_init_template: TargetInitTemplate,
-      expected_total_supply: IDL.Nat,
+      expected_total_supply: IDL.Opt(IDL.Nat),
+      expected_controller: IDL.Opt(IDL.Principal),
       page_size: IDL.Opt(IDL.Nat32),
+      max_install_arg_bytes: IDL.Opt(IDL.Nat64),
     });
   };
 
@@ -162,7 +216,14 @@ async function main() {
       {
         orchestrator_canister_id: orchId.toText(),
         source_canister_id: sourceCanisterId.toText(),
-        source_minting_account: sourceMinting.owner.toText(),
+        new_minting_account: BLACKHOLE,
+        new_minting_is_blackhole: !process.env.NEW_MINTING_ACCOUNT,
+        token_symbol: srcSymbol,
+        token_name: srcName,
+        transfer_fee: srcFee.toString(),
+        decimals: srcDecimals,
+        logo_forwarded: logoFound,
+        checkpoint_armed: armCheckpoint,
         expected_total_supply: expectedSupply.toString(),
         page_size: PAGE_SIZE,
         init_args_bytes: encoded.byteLength,

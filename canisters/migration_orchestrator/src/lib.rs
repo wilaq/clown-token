@@ -49,15 +49,31 @@ pub struct InitArgs {
     /// which wasm bytes will be installed.
     pub target_wasm_module: serde_bytes::ByteBuf,
     /// The Init record for the target ledger, with `initial_balances = vec {}`.
-    /// At Install time we splice the snapshot in.
+    /// At Install time we splice the snapshot in. NOTE: `minting_account` here
+    /// is the FINAL minting account of the new ledger — default to a blackhole
+    /// principal to keep mint neutralized (the rust ledger lets `minting_account`
+    /// mint, unlike the motoko ledger which hard-disables it). It is NOT
+    /// changeable after install (rust UpgradeArgs has no minting_account field),
+    /// so it must be correct at install time.
     pub target_init_template: TargetInitTemplate,
-    /// Sanity checkpoint: the orchestrator refuses to proceed if the
-    /// snapshot sum disagrees with this value. Set by the deployer from
-    /// `icrc1_total_supply` immediately before scheduling the migration.
-    pub expected_total_supply: Nat,
+    /// OPTIONAL operator checkpoint. If `Some`, the orchestrator hard-fails
+    /// unless the snapshot sum equals this exact value — catches "supply changed
+    /// since the human inspected it". Capture it right before execution, never
+    /// stale. If `None`, the checkpoint is skipped (the summed-vs-live-supply
+    /// invariant below is always enforced regardless).
+    pub expected_total_supply: Option<Nat>,
+    /// OPTIONAL extra authorized principal (e.g. the SNS governance canister id)
+    /// accepted in addition to the canister's own controllers. Lets auth work
+    /// even where self `canister_status` is restricted.
+    pub expected_controller: Option<Principal>,
     /// Number of (account, balance) rows per `list_balances` call.
     /// Default 5000 if you pass None.
     pub page_size: Option<u32>,
+    /// Safety ceiling on the assembled single-shot install arg (bytes). If the
+    /// encoded init (wasm + balances) would exceed this, Installing hard-fails
+    /// with guidance rather than silently over-stuffing the message. Default
+    /// 1_800_000 (just under the ~2 MiB inter-canister message limit).
+    pub max_install_arg_bytes: Option<u64>,
 }
 
 /// Mirror of the rust icrc-ledger's `Init` record, minus `initial_balances`
@@ -230,11 +246,14 @@ async fn assert_caller_is_controller() -> Result<(), String> {
     )
     .await
     .map_err(|(code, msg)| format!("canister_status failed: {code:?} {msg}"))?;
-    if canister_status.settings.controllers.iter().any(|p| *p == caller) {
+    let expected_controller = with_state(|s| s.init.expected_controller);
+    let allowed = canister_status.settings.controllers.iter().any(|p| *p == caller)
+        || expected_controller == Some(caller);
+    if allowed {
         Ok(())
     } else {
         Err(format!(
-            "Caller {} is not in controllers list ({})",
+            "Caller {} is not in controllers list ({}) nor the expected_controller",
             caller,
             canister_status
                 .settings
@@ -338,38 +357,52 @@ fn get_snapshot_page(start: u64, limit: u64) -> Vec<(Account, Nat)> {
 // Phase driver — public update
 // ===========================================================================
 
-/// Idempotent per-phase advance. Calling repeatedly walks the state machine
-/// one step at a time. Useful for the test harness and for human-paced
-/// migrations where each phase wants explicit operator confirmation.
+/// Advance the state machine by exactly one step, dispatching on the CURRENT
+/// phase. Each phase is a no-op / pass-through once already past it, so this is
+/// safe to call repeatedly and resumes from wherever the persisted phase left
+/// off (E2). Snapshotting advances a bounded number of pages per call and stays
+/// in Snapshotting until the export is complete.
+async fn advance_one() -> Result<Phase, String> {
+    let current = with_state(|s| s.phase.clone());
+    match current {
+        Phase::Idle => set_readonly_phase().await,
+        Phase::SettingReadonly => set_readonly_phase().await,
+        Phase::Snapshotting { .. } => snapshot_phase().await,
+        Phase::Installing => install_phase().await,
+        Phase::Verifying { .. } => verify_phase().await,
+        Phase::Done { .. } => Ok(current),
+        Phase::Failed { stage, error } => Err(format!("in Failed({stage}): {error}")),
+    }
+}
+
+/// Idempotent per-phase advance — one step per call. Useful for human-paced
+/// migrations where each phase wants explicit operator confirmation, and for
+/// driving the bounded snapshot from off-chain.
 #[update]
 async fn execute_phase() -> Result<Phase, String> {
     assert_caller_is_controller().await?;
     let _guard = busy_lock()?;
-
-    let current = with_state(|s| s.phase.clone());
-    match current {
-        Phase::Idle => set_readonly_phase().await,
-        Phase::SettingReadonly => snapshot_phase().await,
-        Phase::Snapshotting { .. } => snapshot_phase().await,
-        Phase::Installing => Err("Installing is non-resumable; call execute_all to recover".into()),
-        Phase::Verifying { .. } => verify_phase().await,
-        Phase::Done { .. } => Ok(current),
-        Phase::Failed { .. } => Err("Migration is in Failed state; inspect via get_status".into()),
-    }
+    advance_one().await
 }
 
-/// Run every phase in sequence. Resumes from the last successful checkpoint
-/// (e.g. if Snapshotting was interrupted mid-way, calling execute_all again
-/// will continue from the saved offset). Halts on Failed.
+/// Drive the state machine to a terminal phase. Dispatches by current phase
+/// each iteration (so it resumes correctly after a partial run and loops the
+/// bounded snapshot until the export completes). Halts on Done or Failed.
 #[update]
 async fn execute_all() -> Result<Status, String> {
     assert_caller_is_controller().await?;
     let _guard = busy_lock()?;
 
-    set_readonly_phase().await?;
-    snapshot_phase().await?;
-    install_phase().await?;
-    verify_phase().await?;
+    loop {
+        let phase = with_state(|s| s.phase.clone());
+        match phase {
+            Phase::Done { .. } => break,
+            Phase::Failed { stage, error } => return Err(format!("{stage}: {error}")),
+            _ => {
+                advance_one().await?;
+            }
+        }
+    }
     Ok(with_state(|s| s.status()))
 }
 
@@ -442,6 +475,13 @@ async fn set_readonly_phase() -> Result<Phase, String> {
     Ok(with_state(|s| s.phase.clone()))
 }
 
+/// Max `list_balances` pages to pull per `snapshot_phase` invocation. Bounds
+/// the per-message instruction cost so a large holder set can't trap a single
+/// call (B2). The off-chain driver calls execute_phase/execute_all repeatedly;
+/// each call is a fresh message with a full instruction budget, resuming from
+/// the persisted offset.
+const PAGES_PER_CALL: u64 = 20;
+
 async fn snapshot_phase() -> Result<Phase, String> {
     let (source, page_size) = with_state(|s| {
         (
@@ -450,12 +490,27 @@ async fn snapshot_phase() -> Result<Phase, String> {
         )
     });
 
+    // B3: re-assert the source is frozen before reading a page-batch, so a
+    // mis-sequenced run can never snapshot a live (mutating) ledger.
+    let (is_readonly,): (bool,) = ic_cdk::call(source, "is_readonly", ())
+        .await
+        .map_err(|(c, m)| format!("is_readonly check failed: {c:?} {m}"))?;
+    if !is_readonly {
+        return fail("Snapshotting", "source is not read-only mid-snapshot".into());
+    }
+
     let mut offset = match with_state(|s| s.phase.clone()) {
         Phase::Snapshotting { offset, .. } => offset,
         _ => 0,
     };
 
+    // Pull at most PAGES_PER_CALL pages this invocation.
+    let mut pages = 0u64;
+    let mut complete = false;
     loop {
+        if pages >= PAGES_PER_CALL {
+            break; // bounded; stay in Snapshotting, resume next call
+        }
         let (page,): (Vec<(Account, Nat)>,) =
             ic_cdk::call(source, "list_balances", (Nat::from(offset), Nat::from(page_size)))
                 .await
@@ -468,19 +523,25 @@ async fn snapshot_phase() -> Result<Phase, String> {
                 rows_so_far: s.snapshot.len() as u64,
             };
         });
-        log(format!(
-            "snapshot_phase: offset={} received={} cumulative={}",
-            offset,
-            received,
-            with_state(|s| s.snapshot.len()),
-        ));
+        offset += received;
+        pages += 1;
         if received < page_size {
+            complete = true;
             break;
         }
-        offset += received;
+    }
+    log(format!(
+        "snapshot_phase: offset={} cumulative={} complete={}",
+        offset,
+        with_state(|s| s.snapshot.len()),
+        complete,
+    ));
+    if !complete {
+        // More pages remain; caller loops back into snapshot_phase.
+        return Ok(with_state(|s| s.phase.clone()));
     }
 
-    // Sanity-check sum against icrc1_total_supply.
+    // ---- export complete: integrity gates (A1) ----
     let (supply,): (Nat,) = ic_cdk::call(source, "icrc1_total_supply", ())
         .await
         .map_err(|(c, m)| format!("icrc1_total_supply call failed: {c:?} {m}"))?;
@@ -489,20 +550,27 @@ async fn snapshot_phase() -> Result<Phase, String> {
             .iter()
             .fold(Nat::from(0u32), |acc, (_, b)| acc + b.clone())
     });
-    let expected = with_state(|s| s.init.expected_total_supply.clone());
+    // HARD STOP: the snapshot must account for every token. summed == live
+    // total_supply by construction; a mismatch means the export missed holders
+    // or the ledger wasn't truly frozen. Do not migrate.
     if summed != supply {
-        log(format!(
-            "snapshot_phase: WARNING supply_match=false summed={summed} on_chain={supply}"
-        ));
-    }
-    if summed != expected {
         return fail(
             "Snapshotting",
-            format!("summed snapshot {summed} != expected {expected}"),
+            format!("integrity stop: summed balances {summed} != live total_supply {supply}"),
         );
+    }
+    // OPTIONAL operator checkpoint: only enforced if armed.
+    if let Some(expected) = with_state(|s| s.init.expected_total_supply.clone()) {
+        if summed != expected {
+            return fail(
+                "Snapshotting",
+                format!("operator checkpoint stop: summed {summed} != expected {expected}"),
+            );
+        }
     }
 
     with_state_mut(|s| s.phase = Phase::Installing);
+    log(format!("snapshot_phase: complete, {summed} across {} holders", with_state(|s| s.snapshot.len())));
     Ok(with_state(|s| s.phase.clone()))
 }
 
@@ -519,6 +587,7 @@ async fn install_phase() -> Result<Phase, String> {
         )
     });
 
+    let holders = snapshot.len() as u64;
     let init_args = TargetInitArgs {
         minting_account: template.minting_account,
         fee_collector_account: template.fee_collector_account,
@@ -536,6 +605,36 @@ async fn install_phase() -> Result<Phase, String> {
     let ledger_arg = TargetLedgerArg::Init(init_args);
     let encoded = candid::encode_one(&ledger_arg)
         .map_err(|e| format!("candid encode failed: {e}"))?;
+
+    // C1 size guard. Single-shot install ships wasm + all balances in one
+    // message. install_code's `minting_account` is NOT changeable on upgrade
+    // (rust UpgradeArgs has no such field), so the post-init-mint workaround is
+    // a dead end — single-shot is the only clean atomic load. If the assembled
+    // arg would exceed the message ceiling, hard-fail with guidance rather than
+    // silently over-stuffing it. For oversize holder sets the real fix is a
+    // forked rust ledger with a chunked balance-import endpoint.
+    let ceiling = with_state(|s| s.init.max_install_arg_bytes.unwrap_or(1_800_000));
+    let total = wasm.len() as u64 + encoded.len() as u64;
+    if total > ceiling {
+        return fail(
+            "Installing",
+            format!(
+                "single-shot install too large: wasm {} B + init {} B = {} B > ceiling {} B \
+                 ({} holders). minting_account is not upgrade-changeable so post-init-mint is \
+                 not viable; a forked rust ledger with a chunked balance-import endpoint is \
+                 required for this holder count.",
+                wasm.len(),
+                encoded.len(),
+                total,
+                ceiling,
+                holders,
+            ),
+        );
+    }
+    log(format!(
+        "install_phase: single-shot ok ({} holders, wasm {} B + init {} B = {} B <= {} B)",
+        holders, wasm.len(), encoded.len(), total, ceiling
+    ));
 
     let install_args = InstallCodeArgument {
         mode: CanisterInstallMode::Reinstall,

@@ -103,11 +103,19 @@ export const idlFactory = ({ IDL }) => {
     total_used: IDL.Func([], [IDL.Nat], ["query"]),
   });
 
+  const Value = IDL.Variant({
+    Nat: IDL.Nat,
+    Int: IDL.Int,
+    Text: IDL.Text,
+    Blob: IDL.Vec(IDL.Nat8),
+  });
+
   return IDL.Service({
     icrc1_name: IDL.Func([], [IDL.Text], ["query"]),
     icrc1_symbol: IDL.Func([], [IDL.Text], ["query"]),
     icrc1_decimals: IDL.Func([], [IDL.Nat8], ["query"]),
     icrc1_fee: IDL.Func([], [Balance], ["query"]),
+    icrc1_metadata: IDL.Func([], [IDL.Vec(IDL.Tuple(IDL.Text, Value))], ["query"]),
     icrc1_total_supply: IDL.Func([], [Balance], ["query"]),
     icrc1_minting_account: IDL.Func([], [IDL.Opt(Account)], ["query"]),
     icrc1_balance_of: IDL.Func([Account], [Balance], ["query"]),

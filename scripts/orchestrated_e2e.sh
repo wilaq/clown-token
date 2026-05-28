@@ -129,21 +129,22 @@ dfx build icrc1
 echo "[orch] installing icrc1"
 dfx canister install icrc1 --argument-file out/init_local.txt --mode reinstall --yes
 
-# Step 3: install orchestrator wasm. The orchestrator's init args splice in
-# the source's live state (minting_account + total_supply), so we run that
-# AFTER the source is installed.
-echo "[orch] installing migration_orchestrator (via 02b_deploy_orchestrator.mjs)"
-node scripts/02b_deploy_orchestrator.mjs
-
-# Step 4: add orchestrator as a controller of source so install_code works later.
+# Step 3: add orchestrator as a controller of source so install_code works later.
 echo "[orch] adding $ORCH_ID as controller of icrc1"
 dfx canister update-settings icrc1 --add-controller "$ORCH_ID"
 
-# Step 5: generate test traffic on the source ledger.
+# Step 4: generate test traffic on the source ledger (BEFORE deploying the
+# orchestrator, so the operator checkpoint it captures reflects the final
+# post-traffic supply — audit fix A1).
 echo "[orch] generating $N_TXS test transactions"
 N_TXS=$N_TXS N_HOLDERS_SEED=$N_HOLDERS_SEED N_RANDOM_HOLDERS=$N_RANDOM_HOLDERS \
   IN_FLIGHT=$IN_FLIGHT PROGRESS_EVERY=20 CHECK_EVERY=50 \
   node scripts/03_generate_txs.mjs
+
+# Step 5: install orchestrator wasm + init. Runs after traffic so it captures
+# the source's live params/metadata/supply; arm the operator checkpoint.
+echo "[orch] installing migration_orchestrator (via 02b_deploy_orchestrator.mjs)"
+ARM_CHECKPOINT=1 node scripts/02b_deploy_orchestrator.mjs
 
 # Step 6: drive the orchestrator state machine.
 echo "[orch] executing migration"
