@@ -108,6 +108,40 @@ The vendored wasm in this repo is restored to the official one afterward; this
 patch + the validation above is the artifact for the team's CI to build the
 production wasm.
 
+## Block-index continuity additions (`external_archives`)
+
+For migrations that want the new ledger's `icrc3_get_blocks(K, L)` to keep
+returning historical txs for `K < N`, the patch additionally:
+
+1. Exposes three fields on `Archive` as `pub`
+   (`rs/ledger_suite/common/ledger_canister_core/src/archive.rs`): `nodes`,
+   `nodes_block_ranges`, `num_archived_blocks`. Without this, the ledger
+   crate can't reach in to pre-seed the registry.
+2. Adds `ExternalArchiveEntry { canister_id : principal; start : nat64; end :
+   nat64 }` and `InitArgs.external_archives : opt vec ExternalArchiveEntry`
+   in `rs/ledger_suite/icrc1/ledger/src/lib.rs` + `ledger.did`. The
+   orchestrator passes a single entry covering `[0, N-1]` pointing at the
+   `clown_archive_bridge` canister.
+3. In `from_init_args`, after the Ledger struct is constructed and before
+   `initial_balances` is applied, validates ranges (must start at 0, be
+   contiguous, non-empty), pushes them into `archive.nodes` /
+   `archive.nodes_block_ranges`, and sets BOTH `archive.num_archived_blocks`
+   AND `blockchain.num_archived_blocks` to the cutoff. (The latter is
+   critical — `Blockchain::chain_length()` reads its own counter, not the
+   Archive's, so without bumping blockchain.num_archived_blocks the first
+   imported mint lands at index 0 instead of N.)
+4. `last_hash` is left at `None`, so the first locally-written block (e.g.
+   the first `import_balances` mint) gets index N and serves as the
+   cryptographic genesis of the new chain — documented in
+   [MIGRATION_RUNBOOK.md](MIGRATION_RUNBOOK.md).
+
+The pre-seeded archive id MUST implement `remaining_capacity : () -> nat64
+query` returning 0 (the rust ledger calls this on the LAST archive node to
+decide whether to reuse or spawn a fresh archive — returning 0 tells it
+"this one is full, spawn a new one for post-N blocks"). It does NOT need to
+implement `append_blocks` — the rust ledger never tries to write to the
+external archive, only the dynamically-spawned ones.
+
 ## Why this is a patch, not a prebuilt wasm in this repo
 
 The official ledger is **not buildable in this project's environment.** Its

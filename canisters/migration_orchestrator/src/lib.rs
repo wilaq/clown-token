@@ -6,8 +6,20 @@
 //! it execute the migration, and reclaim control afterward.
 //!
 //! State machine (single-threaded; reentrancy guarded by `BUSY`):
-//!   Idle → SettingReadonly → Snapshotting → Installing → Verifying → Done
+//!   Idle → SettingReadonly → (Bridging?) → Snapshotting → Installing
+//!        → Importing → Finalizing → Verifying → Done
 //!   any → Failed { stage, error }
+//!
+//! `Bridging` is OPTIONAL — only entered when the operator wired up a
+//! pre-allocated archive bridge in InitArgs (`bridge_wasm_module` +
+//! `bridge_canister_id`). Without that, transactions in the old motoko
+//! archive are accessible only via the legacy canister directly, and the
+//! new rust ledger's chain starts at index 0. With it, the orchestrator
+//! freezes the source, snapshots the in-memory unarchived buffer into the
+//! bridge, installs the rust ledger with `external_archives = [{bridge, 0,
+//! N-1}]`, and the new chain continues at index N — so
+//! `icrc3_get_blocks(K, L)` for `K < N` transparently routes through the
+//! bridge to the legacy motoko archive + baked-in buffer.
 //!
 //! See `migration_orchestrator.did` for the candid interface.
 
@@ -61,6 +73,96 @@ struct ListBalancesPage {
     next_offset: Option<Nat>,
 }
 
+// ---------- Bridging-phase wire types ----------
+// These mirror the motoko ledger's `Transaction` (src/ICRC1/Types.mo:46-111) and
+// the bridge canister's `BridgeInitArgs` (canisters/clown_archive_bridge/Bridge.mo).
+// Kept byte-compatible on the wire: the orchestrator decodes
+// `get_transactions(start, length)` into `LegacyGetTransactionsResponse`, takes
+// the `transactions` field, and re-encodes that exact vector into the bridge's
+// init args. No transformation in between — bridge type ≡ motoko type.
+
+#[derive(CandidType, Deserialize, Serialize, Clone, Debug)]
+pub struct LegacyTxAccount {
+    pub owner: Principal,
+    pub subaccount: Option<serde_bytes::ByteBuf>,
+}
+
+#[derive(CandidType, Deserialize, Serialize, Clone, Debug)]
+pub struct LegacyMint {
+    pub to: LegacyTxAccount,
+    pub amount: Nat,
+    pub memo: Option<serde_bytes::ByteBuf>,
+    pub created_at_time: Option<u64>,
+}
+
+#[derive(CandidType, Deserialize, Serialize, Clone, Debug)]
+pub struct LegacyBurn {
+    pub from: LegacyTxAccount,
+    pub amount: Nat,
+    pub memo: Option<serde_bytes::ByteBuf>,
+    pub created_at_time: Option<u64>,
+}
+
+#[derive(CandidType, Deserialize, Serialize, Clone, Debug)]
+pub struct LegacyTransfer {
+    pub from: LegacyTxAccount,
+    pub to: LegacyTxAccount,
+    pub amount: Nat,
+    pub fee: Option<Nat>,
+    pub memo: Option<serde_bytes::ByteBuf>,
+    pub created_at_time: Option<u64>,
+}
+
+#[derive(CandidType, Deserialize, Serialize, Clone, Debug)]
+pub struct LegacyTransaction {
+    pub kind: String,
+    pub mint: Option<LegacyMint>,
+    pub burn: Option<LegacyBurn>,
+    pub transfer: Option<LegacyTransfer>,
+    pub index: Nat,
+    pub timestamp: u64,
+}
+
+#[derive(CandidType, Serialize, Clone, Debug)]
+struct LegacyGetTransactionsRequest {
+    start: Nat,
+    length: Nat,
+}
+
+/// Motoko ledger's `GetTransactionsResponse`. We ignore `archived_transactions`
+/// because the orchestrator only queries `[archived_end+1, N)` — that range is
+/// entirely in the source ledger's in-memory live buffer, never forwarded.
+#[derive(CandidType, Deserialize, Debug)]
+struct LegacyGetTransactionsResponse {
+    log_length: Nat,
+    first_index: Nat,
+    transactions: Vec<LegacyTransaction>,
+    #[serde(default)]
+    archived_transactions: Vec<candid::Reserved>,
+}
+
+/// Mirrors `BridgeInitArgs` in `canisters/clown_archive_bridge/Bridge.mo`.
+/// Encoded by the orchestrator + passed to `install_code` as the bridge's
+/// `arg`. The bridge canister actor class header takes a single record by
+/// the same name (motoko anonymous record); candid match is by field name.
+#[derive(CandidType, Serialize, Clone, Debug)]
+struct BridgeInitArgs {
+    legacy_archive_id: Principal,
+    archived_end: Nat,
+    unarchived_buffer: Vec<LegacyTransaction>,
+}
+
+/// Mirrors `ExternalArchiveEntry` in the patched rust ledger
+/// (`rs/ledger_suite/icrc1/ledger/src/lib.rs`). Spliced into
+/// `TargetInitArgs.external_archives` so the rust ledger pre-seeds its
+/// archive callback registry to delegate `[start, end]` to the bridge.
+#[derive(CandidType, Serialize, Deserialize, Clone, Debug)]
+pub struct ExternalArchiveEntry {
+    pub canister_id: Principal,
+    pub start: u64,
+    pub end: u64,
+}
+
 #[derive(CandidType, Deserialize, Serialize, Clone, Debug)]
 pub struct InitArgs {
     /// The motoko CLOWN ledger we're migrating from.
@@ -95,6 +197,21 @@ pub struct InitArgs {
     /// with guidance rather than silently over-stuffing the message. Default
     /// 1_800_000 (just under the ~2 MiB inter-canister message limit).
     pub max_install_arg_bytes: Option<u64>,
+    /// OPTIONAL: enable block-index continuity via an archive bridge canister.
+    /// If `Some`, the orchestrator runs a `Bridging` phase between
+    /// `SettingReadonly` and `Snapshotting` that fetches the source ledger's
+    /// in-memory unarchived buffer and installs the bridge wasm with init
+    /// args `{legacy_archive_id, archived_end, unarchived_buffer}`. The
+    /// rust ledger is then installed with
+    /// `external_archives = [{bridge, 0, N-1}]` so its block-index space
+    /// starts at N instead of 0. Pre-allocate the bridge canister id off-
+    /// chain (`dfx canister create clown_archive_bridge --no-wallet`) and
+    /// transfer controllership to the orchestrator before kicking off the
+    /// migration. If `None`, the orchestrator skips Bridging and the new
+    /// rust chain starts at index 0 (legacy archive remains separate /
+    /// independent).
+    pub bridge_wasm_module: Option<serde_bytes::ByteBuf>,
+    pub bridge_canister_id: Option<Principal>,
 }
 
 /// Mirror of the rust icrc-ledger's `Init` record, minus `initial_balances`
@@ -161,6 +278,11 @@ struct TargetInitArgs {
     paused: Option<bool>,
     migration_loader: Option<Principal>,
     expected_total_supply: Option<Nat>,
+    /// Block-index continuity: when set, the rust ledger pre-seeds its
+    /// archive callback registry with these external archive pointers and
+    /// starts its own local chain at the cutoff (sum of range lengths).
+    /// Ranges must start at 0 and be contiguous and non-overlapping.
+    external_archives: Option<Vec<ExternalArchiveEntry>>,
 }
 
 #[derive(CandidType, Serialize, Clone, Debug)]
@@ -177,6 +299,16 @@ enum TargetLedgerArg {
 pub enum Phase {
     Idle,
     SettingReadonly,
+    /// OPTIONAL block-index-continuity phase. Only entered when
+    /// `init.bridge_wasm_module` + `init.bridge_canister_id` are set. The
+    /// orchestrator pages the source ledger's in-memory unarchived buffer
+    /// (`[archived_end+1, N)`), accumulates it into state, and when the
+    /// fetched count matches `N - (archived_end+1)`, installs the bridge
+    /// wasm with init args carrying the legacy archive id + the captured
+    /// buffer. Resumable: persisted `fetched` counter survives upgrade.
+    Bridging {
+        fetched: u64,
+    },
     Snapshotting {
         offset: u64,
         rows_so_far: u64,
@@ -223,6 +355,13 @@ struct State {
     phase: Phase,
     snapshot: Vec<(Account, Nat)>,
     last_log: String,
+    /// Set by `set_readonly_phase` when the bridge is configured. Cached so
+    /// `bridging_phase` and `install_phase` can both consume them without
+    /// re-querying the source.
+    bridge_chain_cutoff: Option<Nat>,         // N: total tx count at the freeze moment
+    bridge_archived_end: Option<Nat>,         // K-1: last index in legacy archive (inclusive)
+    bridge_legacy_archive: Option<Principal>, // tgok4-… on mainnet, mock on rehearsal
+    bridge_unarchived_buffer: Vec<LegacyTransaction>, // [K, N) txs, accumulated chunk-by-chunk
 }
 
 impl State {
@@ -233,6 +372,10 @@ impl State {
             phase: Phase::Idle,
             snapshot: Vec::new(),
             last_log: format!("initialized; source={}", source),
+            bridge_chain_cutoff: None,
+            bridge_archived_end: None,
+            bridge_legacy_archive: None,
+            bridge_unarchived_buffer: Vec::new(),
         }
     }
 
@@ -339,9 +482,28 @@ fn init(args: InitArgs) {
     STATE.with(|s| *s.borrow_mut() = Some(State::new(args)));
 }
 
+/// Persisted shape — packed into a single tuple so pre/post round-trip is one
+/// stable_save / stable_restore. Bridge fields are tail-appended (always after
+/// the original four) so an orchestrator upgraded from the pre-bridge wasm
+/// stable_restore would fail loudly on a missing field rather than silently
+/// dropping bridge state mid-migration. (Upgrade from pre-bridge is supported:
+/// stable memory layout is one tuple, candid-encoded — if the persisted blob
+/// is the 4-field tuple, callers must re-init via `dfx canister install --mode
+/// reinstall`; mid-bridge upgrade is not.)
+type PersistedState = (
+    InitArgs,
+    Phase,
+    Vec<(Account, Nat)>,
+    String,
+    Option<Nat>,             // bridge_chain_cutoff
+    Option<Nat>,             // bridge_archived_end
+    Option<Principal>,       // bridge_legacy_archive
+    Vec<LegacyTransaction>,  // bridge_unarchived_buffer
+);
+
 #[pre_upgrade]
 fn pre_upgrade() {
-    let snapshot = STATE.with(|s| {
+    let packed: PersistedState = STATE.with(|s| {
         let borrow = s.borrow();
         let state = borrow.as_ref().expect("state not initialized");
         (
@@ -349,21 +511,39 @@ fn pre_upgrade() {
             state.phase.clone(),
             state.snapshot.clone(),
             state.last_log.clone(),
+            state.bridge_chain_cutoff.clone(),
+            state.bridge_archived_end.clone(),
+            state.bridge_legacy_archive,
+            state.bridge_unarchived_buffer.clone(),
         )
     });
-    ic_cdk::storage::stable_save((snapshot,)).expect("stable_save failed");
+    ic_cdk::storage::stable_save((packed,)).expect("stable_save failed");
 }
 
 #[post_upgrade]
 fn post_upgrade() {
-    let ((init, phase, snapshot, last_log),): ((InitArgs, Phase, Vec<(Account, Nat)>, String),) =
+    let (packed,): (PersistedState,) =
         ic_cdk::storage::stable_restore().expect("stable_restore failed");
+    let (
+        init,
+        phase,
+        snapshot,
+        last_log,
+        bridge_chain_cutoff,
+        bridge_archived_end,
+        bridge_legacy_archive,
+        bridge_unarchived_buffer,
+    ) = packed;
     STATE.with(|s| {
         *s.borrow_mut() = Some(State {
             init,
             phase,
             snapshot,
             last_log,
+            bridge_chain_cutoff,
+            bridge_archived_end,
+            bridge_legacy_archive,
+            bridge_unarchived_buffer,
         });
     });
 }
@@ -407,6 +587,7 @@ async fn advance_one() -> Result<Phase, String> {
     match current {
         Phase::Idle => set_readonly_phase().await,
         Phase::SettingReadonly => set_readonly_phase().await,
+        Phase::Bridging { .. } => bridging_phase().await,
         Phase::Snapshotting { .. } => snapshot_phase().await,
         Phase::Installing => install_phase().await,
         Phase::Importing { .. } => import_phase().await,
@@ -466,6 +647,9 @@ async fn abort_and_restore_source() -> Result<(), String> {
     ) {
         return Err(format!("Cannot abort from phase {phase:?}"));
     }
+    // Bridging / Snapshotting are abortable. Aborting from Bridging just
+    // discards the partially accumulated buffer; the bridge canister has not
+    // yet been install_code'd (that happens only when the buffer is complete).
     let source = with_state(|s| s.init.source_canister_id);
     let res: Result<(MotokoResult,), _> =
         ic_cdk::call(source, "set_readonly", (false,)).await;
@@ -475,6 +659,10 @@ async fn abort_and_restore_source() -> Result<(), String> {
             with_state_mut(|s| {
                 s.phase = Phase::Idle;
                 s.snapshot.clear();
+                s.bridge_chain_cutoff = None;
+                s.bridge_archived_end = None;
+                s.bridge_legacy_archive = None;
+                s.bridge_unarchived_buffer.clear();
             });
             Ok(())
         }
@@ -513,15 +701,287 @@ async fn set_readonly_phase() -> Result<Phase, String> {
         );
     }
 
-    with_state_mut(|s| {
-        s.phase = Phase::Snapshotting {
-            offset: 0,
-            rows_so_far: 0,
-        };
-        s.snapshot.clear();
+    // Capture the chain layout NOW, while the source is frozen — N and K and
+    // legacy_archive are stable from this point forward, so any subsequent
+    // bridging / installing step that needs them sees a consistent view. We
+    // capture even if `bridge_canister_id.is_none()` (cheap, and lets
+    // `get_status` surface the chain length to operators) but only act on it
+    // when entering `Bridging`.
+    let bridge_configured = with_state(|s| {
+        s.init.bridge_canister_id.is_some() && s.init.bridge_wasm_module.is_some()
     });
-    log("set_readonly_phase: done; source is readonly");
+    if bridge_configured {
+        let (n,): (Nat,) = ic_cdk::call(source, "get_total_tx", ())
+            .await
+            .map_err(|(c, m)| format!("get_total_tx call failed: {c:?} {m}"))?;
+        let (k,): (Nat,) = ic_cdk::call(source, "get_archive_stored_txs", ())
+            .await
+            .map_err(|(c, m)| format!("get_archive_stored_txs call failed: {c:?} {m}"))?;
+        let (legacy_archive,): (Principal,) = ic_cdk::call(source, "get_archive", ())
+            .await
+            .map_err(|(c, m)| format!("get_archive call failed: {c:?} {m}"))?;
+        if k > n {
+            return fail(
+                "SettingReadonly",
+                format!("chain layout invalid: archived_stored {k} > total_tx {n}"),
+            );
+        }
+        // K can equal N (every tx already archived; no live buffer) — fine,
+        // the buffer is empty and we still want the bridge to serve `[0, K-1]`.
+        let archived_end = if k == Nat::from(0u64) {
+            // No archive yet at the freeze moment (extreme edge: brand-new
+            // ledger). Skip the bridge — there's nothing to bridge to. The
+            // operator should drop bridge_canister_id and restart, since the
+            // bridge install would fail validation (archived_end + 1 = 1,
+            // but we'd have 0 in legacy and 0 in buffer => cutoff = 0,
+            // external_archives would be empty/invalid).
+            return fail(
+                "SettingReadonly",
+                "source has no transactions; bridge cannot serve a 0-length \
+                 range. Drop bridge_canister_id / bridge_wasm_module from \
+                 InitArgs and re-init for a fresh-genesis migration."
+                    .into(),
+            );
+        } else {
+            // archived_end = K - 1 (inclusive last index in legacy archive)
+            k.clone() - Nat::from(1u64)
+        };
+        with_state_mut(|s| {
+            s.bridge_chain_cutoff = Some(n.clone());
+            s.bridge_archived_end = Some(archived_end.clone());
+            s.bridge_legacy_archive = Some(legacy_archive);
+            s.bridge_unarchived_buffer.clear();
+            s.phase = Phase::Bridging { fetched: 0 };
+        });
+        log(format!(
+            "set_readonly_phase: source frozen; chain layout N={n} K={k} \
+             archived_end={archived_end} legacy_archive={legacy_archive}; \
+             transitioning to Bridging"
+        ));
+    } else {
+        with_state_mut(|s| {
+            s.phase = Phase::Snapshotting {
+                offset: 0,
+                rows_so_far: 0,
+            };
+            s.snapshot.clear();
+        });
+        log("set_readonly_phase: done; source is readonly (no bridge configured)");
+    }
     Ok(with_state(|s| s.phase.clone()))
+}
+
+// ===========================================================================
+// Bridging — block-index-continuity phase.
+//
+// Runs only when InitArgs has bridge_wasm_module + bridge_canister_id set.
+// Goal: stand up the archive bridge canister at `bridge_canister_id` so the
+// rust ledger can pre-seed an archive callback pointing at it for the range
+// `[0, N-1]`.
+//
+// Steps (resumable; phase persists across calls):
+//   1. While `fetched < buffer_len = N - (archived_end+1)`:
+//        - call source.get_transactions(archived_end+1+fetched, chunk_size)
+//        - append the response's `transactions` (live buffer slice) to
+//          state.bridge_unarchived_buffer
+//        - bump fetched
+//   2. Once the buffer is full, install_code(Reinstall) on
+//      bridge_canister_id with the bridge wasm + encoded BridgeInitArgs.
+//   3. Transition to Snapshotting.
+// ===========================================================================
+
+/// Max txs per `get_transactions` call to the source. Stays under motoko's
+/// MAX_TRANSACTIONS_PER_REQUEST = 5_000 and gives plenty of reply-size head-
+/// room (~70 B per Transaction × 1_000 ≈ 70 KB).
+const BRIDGE_FETCH_CHUNK: u64 = 1_000;
+/// Number of fetch chunks per `execute_phase` invocation. Same loop-bound
+/// pattern as `PAGES_PER_CALL` / `IMPORT_BATCHES_PER_CALL`.
+const BRIDGE_CHUNKS_PER_CALL: u64 = 4;
+
+async fn bridging_phase() -> Result<Phase, String> {
+    let (source, archived_end, cutoff_n, legacy_archive, bridge_id, bridge_wasm) =
+        with_state(|s| {
+            (
+                s.init.source_canister_id,
+                s.bridge_archived_end.clone(),
+                s.bridge_chain_cutoff.clone(),
+                s.bridge_legacy_archive,
+                s.init.bridge_canister_id,
+                s.init.bridge_wasm_module.clone(),
+            )
+        });
+    let (archived_end, cutoff_n, legacy_archive, bridge_id, bridge_wasm) = match (
+        archived_end,
+        cutoff_n,
+        legacy_archive,
+        bridge_id,
+        bridge_wasm,
+    ) {
+        (Some(a), Some(n), Some(la), Some(b), Some(w)) => (a, n, la, b, w),
+        _ => {
+            return fail(
+                "Bridging",
+                "bridge layout / wasm / canister id not populated in state"
+                    .into(),
+            );
+        }
+    };
+
+    // first_buffer_index = archived_end + 1 = K
+    let first_buffer_index = archived_end.clone() + Nat::from(1u64);
+    // buffer_len = N - K   (number of live, unarchived txs at the freeze)
+    let buffer_len_nat = cutoff_n.clone() - first_buffer_index.clone();
+    let buffer_len: u64 = nat_to_u64_or_fail(&buffer_len_nat)
+        .map_err(|e| format!("buffer length overflows u64: {e}"))?;
+    // The total here is always small in practice (~1_405 on mainnet, ≤500 in
+    // local rehearsal). A 64-bit cast is safe.
+
+    let mut fetched = match with_state(|s| s.phase.clone()) {
+        Phase::Bridging { fetched } => fetched,
+        _ => 0,
+    };
+
+    if buffer_len == 0 {
+        log(
+            "bridging_phase: live buffer is empty (K == N); installing bridge \
+             with empty buffer immediately",
+        );
+    }
+
+    // ---- fetch loop ----
+    let mut chunks_done = 0u64;
+    while chunks_done < BRIDGE_CHUNKS_PER_CALL && fetched < buffer_len {
+        // Defence-in-depth: re-confirm the source is still frozen each chunk.
+        let (is_ro,): (bool,) = ic_cdk::call(source, "is_readonly", ())
+            .await
+            .map_err(|(c, m)| format!("is_readonly check failed: {c:?} {m}"))?;
+        if !is_ro {
+            return fail(
+                "Bridging",
+                "source is not read-only mid-bridging-fetch".into(),
+            );
+        }
+
+        let want = std::cmp::min(BRIDGE_FETCH_CHUNK, buffer_len - fetched);
+        let start = first_buffer_index.clone() + Nat::from(fetched);
+        let req = LegacyGetTransactionsRequest {
+            start: start.clone(),
+            length: Nat::from(want),
+        };
+        let resp: Result<(LegacyGetTransactionsResponse,), _> =
+            ic_cdk::call(source, "get_transactions", (req,)).await;
+        let (page,) = match resp {
+            Ok(p) => p,
+            Err((code, msg)) => {
+                return fail(
+                    "Bridging",
+                    format!("source.get_transactions failed at start={start}: {code:?} {msg}"),
+                );
+            }
+        };
+        let received = page.transactions.len() as u64;
+        if received == 0 {
+            // The source returned zero rows for a range that should be live —
+            // either log_length lied or the buffer is corrupt. Fail loud.
+            return fail(
+                "Bridging",
+                format!(
+                    "source returned 0 transactions for start={start} length={want} \
+                     (buffer_len={buffer_len}, fetched={fetched}); aborting"
+                ),
+            );
+        }
+        if received > want {
+            return fail(
+                "Bridging",
+                format!(
+                    "source over-delivered: asked for {want}, got {received} at start={start}"
+                ),
+            );
+        }
+        // Validate the first index matches what we asked — the motoko ledger
+        // returns `first_index` so we can cross-check.
+        let expected_first = start.clone();
+        if page.first_index != expected_first {
+            return fail(
+                "Bridging",
+                format!(
+                    "source returned first_index={} but we asked for start={}",
+                    page.first_index, expected_first
+                ),
+            );
+        }
+        with_state_mut(|s| {
+            s.bridge_unarchived_buffer.extend(page.transactions);
+        });
+        fetched += received;
+        chunks_done += 1;
+        with_state_mut(|s| s.phase = Phase::Bridging { fetched });
+    }
+
+    if fetched < buffer_len {
+        log(format!(
+            "bridging_phase: fetched {}/{} buffered txs ({:.1}%), \
+             chunks_this_call={}",
+            fetched,
+            buffer_len,
+            100.0 * fetched as f64 / buffer_len.max(1) as f64,
+            chunks_done,
+        ));
+        return Ok(with_state(|s| s.phase.clone()));
+    }
+
+    // ---- buffer complete: sanity, then install_code the bridge ----
+    let total_buffered = with_state(|s| s.bridge_unarchived_buffer.len() as u64);
+    if total_buffered != buffer_len {
+        return fail(
+            "Bridging",
+            format!(
+                "buffer_len mismatch: state has {total_buffered} txs but \
+                 N-K={buffer_len}"
+            ),
+        );
+    }
+
+    let bridge_init = BridgeInitArgs {
+        legacy_archive_id: legacy_archive,
+        archived_end: archived_end.clone(),
+        unarchived_buffer: with_state(|s| s.bridge_unarchived_buffer.clone()),
+    };
+    let encoded = candid::encode_one(&bridge_init)
+        .map_err(|e| format!("encode BridgeInitArgs failed: {e}"))?;
+    log(format!(
+        "bridging_phase: installing bridge {bridge_id} (wasm {} B + init {} B; \
+         archived_end={archived_end}, unarchived_buffer={total_buffered} txs)",
+        bridge_wasm.len(),
+        encoded.len(),
+    ));
+    let install_args = InstallCodeArgument {
+        mode: CanisterInstallMode::Reinstall,
+        canister_id: bridge_id,
+        wasm_module: bridge_wasm.into_vec(),
+        arg: encoded,
+    };
+    match ic_cdk::api::management_canister::main::install_code(install_args).await {
+        Ok(()) => {
+            log("bridging_phase: bridge install_code succeeded; transitioning to Snapshotting");
+            with_state_mut(|s| {
+                s.phase = Phase::Snapshotting {
+                    offset: 0,
+                    rows_so_far: 0,
+                };
+                s.snapshot.clear();
+                // Keep bridge_unarchived_buffer in state for now — it makes
+                // post-mortem diffing easy, and stable memory has room. (At
+                // most ~280 KB for mainnet CLOWN.) Cleared on abort.
+            });
+            Ok(with_state(|s| s.phase.clone()))
+        }
+        Err((code, msg)) => fail(
+            "Bridging",
+            format!("bridge install_code failed: {code:?} {msg}"),
+        ),
+    }
 }
 
 /// Max `list_balances` pages to pull per `snapshot_phase` invocation. Bounds
@@ -628,16 +1088,40 @@ async fn install_phase() -> Result<Phase, String> {
     with_state_mut(|s| s.phase = Phase::Installing);
     log("install_phase: assembling init args + calling install_code");
 
-    let (source, wasm, template, snapshot) = with_state(|s| {
+    let (source, wasm, template, snapshot, bridge_id, bridge_cutoff) = with_state(|s| {
         (
             s.init.source_canister_id,
             s.init.target_wasm_module.clone(),
             s.init.target_init_template.clone(),
             s.snapshot.clone(),
+            s.init.bridge_canister_id,
+            s.bridge_chain_cutoff.clone(),
         )
     });
 
     let holders = snapshot.len() as u64;
+
+    // ---- block-index-continuity splice ----
+    //
+    // If the bridge is configured AND populated, hand the rust ledger an
+    // `external_archives` pointer covering `[0, N-1]`, pointing at the bridge
+    // canister we installed in Bridging. The rust ledger's pre-seed splice
+    // (clown_custom_queries.patch in /tmp/dfinity-ic) populates
+    // `archive.nodes`, `archive.nodes_block_ranges`, and
+    // `archive.num_archived_blocks = N` so the first local block is at
+    // index N. Hash chain restarts at N with `phash = null` (documented).
+    let external_archives: Option<Vec<ExternalArchiveEntry>> =
+        match (bridge_id, bridge_cutoff.clone()) {
+            (Some(bridge), Some(cutoff)) if cutoff > Nat::from(0u64) => {
+                let end_u64 = nat_to_u64_or_fail(&(cutoff.clone() - Nat::from(1u64)))?;
+                Some(vec![ExternalArchiveEntry {
+                    canister_id: bridge,
+                    start: 0,
+                    end: end_u64,
+                }])
+            }
+            _ => None,
+        };
     // Compute the declared snapshot supply — the rust ledger's
     // finalize_migration hard-fails if imported_so_far != expected. This is
     // the orchestrator's pre-commit + the ledger's post-commit check forming
@@ -667,6 +1151,7 @@ async fn install_phase() -> Result<Phase, String> {
         paused: Some(true),
         migration_loader: Some(ic_cdk::id()),
         expected_total_supply: Some(expected_supply.clone()),
+        external_archives: external_archives.clone(),
     };
     let ledger_arg = TargetLedgerArg::Init(init_args);
     let encoded = candid::encode_one(&ledger_arg)
@@ -881,6 +1366,54 @@ async fn verify_phase() -> Result<Phase, String> {
         return fail("Verifying", format!("{mismatches} sample mismatches"));
     }
 
+    // 3) If the bridge was used, verify the rust ledger's local chain starts
+    //    at N. icrc3_get_blocks([{start=0, length=1}]) on the new ledger
+    //    should return `log_length = N + holders` and one BlockWithId whose
+    //    `id = 0` arrives via the bridge's `archived_blocks` callback. We
+    //    check the cheap log_length part here (single query, no walk); the
+    //    full three-tier walk lives in scripts/11_verify_post_migration.mjs
+    //    where we can iterate cleanly off-canister.
+    let bridge_cutoff = with_state(|s| s.bridge_chain_cutoff.clone());
+    if let Some(cutoff) = bridge_cutoff {
+        let req = vec![LegacyGetTransactionsRequest {
+            start: Nat::from(0u64),
+            length: Nat::from(0u64),
+        }];
+        // The rust ledger's icrc3_get_blocks accepts vec<GetBlocksArg> with
+        // the same {start; length} shape as motoko's GetTransactionsRequest,
+        // so we can reuse the type for the wire call.
+        let result: Result<(Icrc3GetBlocksReply,), _> =
+            ic_cdk::call(source, "icrc3_get_blocks", (req,)).await;
+        match result {
+            Ok((reply,)) => {
+                let expected_chain_length =
+                    cutoff.clone() + Nat::from(snapshot.len() as u64);
+                if reply.log_length != expected_chain_length {
+                    return fail(
+                        "Verifying",
+                        format!(
+                            "icrc3_get_blocks log_length={} but expected \
+                             N+holders={expected_chain_length} \
+                             (cutoff_N={cutoff}, holders={})",
+                            reply.log_length,
+                            snapshot.len(),
+                        ),
+                    );
+                }
+                log(format!(
+                    "verify_phase: bridge chain check OK: log_length={}",
+                    reply.log_length
+                ));
+            }
+            Err((code, msg)) => {
+                return fail(
+                    "Verifying",
+                    format!("icrc3_get_blocks failed: {code:?} {msg}"),
+                );
+            }
+        }
+    }
+
     with_state_mut(|s| {
         s.phase = Phase::Done {
             snapshot_supply: snapshot_supply.clone(),
@@ -890,6 +1423,30 @@ async fn verify_phase() -> Result<Phase, String> {
     });
     log("verify_phase: DONE");
     Ok(with_state(|s| s.phase.clone()))
+}
+
+/// Minimal shape of the rust ledger's `icrc3_get_blocks` reply — we only read
+/// `log_length` here; the bridge-walk assertions live in the harness where
+/// they can drive the full archived_blocks callback chain.
+#[derive(CandidType, Deserialize, Debug)]
+struct Icrc3GetBlocksReply {
+    log_length: Nat,
+    #[serde(default)]
+    blocks: Vec<candid::Reserved>,
+    #[serde(default)]
+    archived_blocks: Vec<candid::Reserved>,
+}
+
+/// Convert a candid Nat to u64. Used at the external_archives splice and the
+/// bridging-phase length math, where ranges are bounded by reasonable mainnet
+/// txn counts (CLOWN: ~233 k). Returns Err if the Nat overflows u64.
+fn nat_to_u64_or_fail(n: &Nat) -> Result<u64, String> {
+    let digits = n.0.to_u64_digits();
+    match digits.len() {
+        0 => Ok(0),
+        1 => Ok(digits[0]),
+        _ => Err(format!("Nat {n} overflows u64")),
+    }
 }
 
 fn fail(stage: &str, error: String) -> Result<Phase, String> {

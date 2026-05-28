@@ -20,6 +20,7 @@ Cargo.lock
 
 # migration test suite
 out/
+.out/
 vendor/canisters.tar
 vendor/icrc1-ledger-official.wasm.gz
 vendor/icrc1-ledger-official.wasm

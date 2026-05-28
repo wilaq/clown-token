@@ -7,17 +7,66 @@
 // out/pre_upgrade_state.json. Writes out/post_migration_report.json.
 
 import { Actor } from "@dfinity/agent";
+import { IDL } from "@dfinity/candid";
 import { Principal } from "@dfinity/principal";
 import { localAgent, loadDfxIdentity, dfxCanisterId } from "./lib/agent.mjs";
 import { log, loadJson } from "./lib/io.mjs";
 import { createPool } from "./lib/pool.mjs";
-import { writeFileSync } from "node:fs";
+import { writeFileSync, existsSync, readFileSync } from "node:fs";
+
+// ICRC-3 wire types. ICRC3Value is recursive (Map can hold ICRC3Value), so we
+// declare it lazily via IDL.Rec(). GetBlocksArg / BlockWithId match the
+// rust ledger's `icrc3_get_blocks` shape; ArchivedBlocks holds the forwarding
+// callback the rust ledger uses to delegate ranges to external archives.
+//
+// The callback annotation is intentionally `query`, not `composite_query`:
+// the rust ledger's ledger.did declares it as `query`, and the rust archive
+// canister exposes its `icrc3_get_blocks` as `query` (not composite). The
+// bridge IS composite_query but is reachable via the standard query path too
+// (the IC dispatcher honors composite queries called from external ingress).
+function icrc3Types(IDL) {
+  const Value = IDL.Rec();
+  Value.fill(
+    IDL.Variant({
+      Blob: IDL.Vec(IDL.Nat8),
+      Text: IDL.Text,
+      Nat: IDL.Nat,
+      Int: IDL.Int,
+      Array: IDL.Vec(Value),
+      Map: IDL.Vec(IDL.Tuple(IDL.Text, Value)),
+    }),
+  );
+  const GetBlocksArg = IDL.Record({ start: IDL.Nat, length: IDL.Nat });
+  const BlockWithId = IDL.Record({ id: IDL.Nat, block: Value });
+  const GetBlocksResult = IDL.Rec();
+  const ArchivedBlocks = IDL.Record({
+    args: IDL.Vec(GetBlocksArg),
+    callback: IDL.Func([IDL.Vec(GetBlocksArg)], [GetBlocksResult], [
+      "query",
+    ]),
+  });
+  GetBlocksResult.fill(
+    IDL.Record({
+      log_length: IDL.Nat,
+      blocks: IDL.Vec(BlockWithId),
+      archived_blocks: IDL.Vec(ArchivedBlocks),
+    }),
+  );
+  const ArchiveInfo = IDL.Record({
+    canister_id: IDL.Principal,
+    start: IDL.Nat,
+    end: IDL.Nat,
+  });
+  const GetArchivesArgs = IDL.Record({ from: IDL.Opt(IDL.Principal) });
+  return { Value, GetBlocksArg, GetBlocksResult, ArchiveInfo, GetArchivesArgs };
+}
 
 const rustIdl = ({ IDL }) => {
   const Sub = IDL.Vec(IDL.Nat8);
   const Account = IDL.Record({ owner: IDL.Principal, subaccount: IDL.Opt(Sub) });
   const Value = IDL.Variant({ Nat: IDL.Nat, Int: IDL.Int, Text: IDL.Text, Blob: IDL.Vec(IDL.Nat8) });
   const MigrationPhase = IDL.Variant({ Loading: IDL.Null, Locked: IDL.Null });
+  const icrc3 = icrc3Types(IDL);
   const TransferArg = IDL.Record({
     from_subaccount: IDL.Opt(Sub),
     to: Account,
@@ -49,13 +98,22 @@ const rustIdl = ({ IDL }) => {
     set_paused: IDL.Func([IDL.Bool], [Result], []),
     import_balances: IDL.Func([IDL.Vec(IDL.Tuple(Account, IDL.Nat))], [Result], []),
     icrc1_transfer: IDL.Func([TransferArg], [IDL.Variant({ Ok: IDL.Nat, Err: TransferError })], []),
+    // ICRC-3 archive surface. Both icrc3_get_blocks and icrc3_get_archives on
+    // the rust ledger are declared as `query` (not composite_query) per
+    // ledger.did, so we annotate likewise to use the regular query ingress.
+    icrc3_get_blocks: IDL.Func([IDL.Vec(icrc3.GetBlocksArg)], [icrc3.GetBlocksResult], ["query"]),
+    icrc3_get_archives: IDL.Func([icrc3.GetArchivesArgs], [IDL.Vec(icrc3.ArchiveInfo)], ["query"]),
   });
 };
 
 async function main() {
   const pre = loadJson("out/pre_upgrade_state.json");
   const id = loadDfxIdentity("minter");
-  const canisterId = dfxCanisterId("icrc1", "local");
+  // SOURCE_CANISTER_NAME defaults to "icrc1" for the existing rehearsal but
+  // can be overridden (e.g. "mock_source_clown") for the synthetic-history
+  // profile. Matches the override in 02b_deploy_orchestrator.mjs.
+  const sourceName = process.env.SOURCE_CANISTER_NAME || "icrc1";
+  const canisterId = dfxCanisterId(sourceName, "local");
   const ledger = Actor.createActor(rustIdl, { agent: await localAgent(id), canisterId });
   // Default identity is a controller of the canister (it created icrc1 in 09)
   // so it can simulate the SNS / DAO calling set_paused(false) as proposal #3.
@@ -181,6 +239,123 @@ async function main() {
   }
   report.checks.transfer_after_unpause = transferAfterUnpauseOk;
 
+  // 10) block-index continuity (only if the bridge was wired in 02b).
+  //
+  // We perform three ICRC-3 reads and one icrc3_get_archives call:
+  //   - icrc3_get_blocks([{start=0, length=5}]) → 5 historical rows, all via
+  //     the bridge's archived_blocks callback; phash = null on each.
+  //   - icrc3_get_blocks([{start=N-2, length=8}]) — the headline three-tier
+  //     walk. Expect ≤ 3 archived_blocks entries (bridge + rust-spawned),
+  //     plus tail blocks from the rust ledger's local log. Walk each callback
+  //     and assemble a contiguous range of 8 indices.
+  //   - icrc3_get_archives({from = null}) → list of pre-seeded + dynamically
+  //     spawned archives. We expect AT LEAST one entry (the bridge); the
+  //     rust-spawned archive may or may not have spawned (depends on
+  //     post-import block count vs. trigger_threshold). If it did spawn, we
+  //     expect exactly two; if not, exactly one.
+  const deploy = existsSync("out/orchestrator_deploy.json")
+    ? JSON.parse(readFileSync("out/orchestrator_deploy.json", "utf8"))
+    : {};
+  const bridgeId = deploy?.bridge?.bridge_canister_id || null;
+  if (bridgeId) {
+    log(`[icrc3] bridge wired in deploy (id=${bridgeId}); running three-tier walk`);
+    const icrc3Report = { bridge_canister_id: bridgeId };
+    try {
+      // -------- check A: read first 5 blocks; all should be bridge-archived
+      const respFirst = await ledger.icrc3_get_blocks([
+        { start: 0n, length: 5n },
+      ]);
+      icrc3Report.first5_log_length = respFirst.log_length.toString();
+      icrc3Report.first5_inline_blocks = respFirst.blocks.length;
+      icrc3Report.first5_archived_blocks = respFirst.archived_blocks.length;
+      // log_length = N + holders_imported (bridge tier + local mint tier).
+      const N = await readBridgeCutoff(await localAgent(id), respFirst.log_length);
+      icrc3Report.derived_N = N.toString();
+
+      // Walk the callbacks to assemble the actual 5 historical blocks.
+      const first5 = await walkAndCollect(IDL, await localAgent(id), [{ start: 0n, length: 5n }], respFirst);
+      icrc3Report.first5_blocks_collected = first5.length;
+      icrc3Report.first5_ids = first5.map((b) => b.id.toString());
+      // Each historical block must omit `phash` (no chain crypto across the bridge).
+      icrc3Report.first5_phash_null = first5.every((b) => !hasField(b.block, "phash"));
+      // Each historical block's btype must be one of the bridge's lowercase markers.
+      icrc3Report.first5_btypes = first5.map((b) => mapField(b.block, "btype"));
+      const validBtypes = ["1mint", "1burn", "1xfer"];
+      icrc3Report.first5_btypes_valid = icrc3Report.first5_btypes.every((bt) =>
+        validBtypes.includes(bt),
+      );
+
+      report.checks.icrc3_first5_via_bridge = icrc3Report.first5_archived_blocks > 0;
+      report.checks.icrc3_first5_phash_null = icrc3Report.first5_phash_null;
+      report.checks.icrc3_first5_btypes_valid = icrc3Report.first5_btypes_valid;
+
+      // -------- check B: list archives; must include the bridge
+      const archives = await ledger.icrc3_get_archives({ from: [] });
+      icrc3Report.archives = archives.map((a) => ({
+        canister_id: a.canister_id.toText(),
+        start: a.start.toString(),
+        end: a.end.toString(),
+      }));
+      const bridgeInList = archives.find(
+        (a) => a.canister_id.toText() === bridgeId,
+      );
+      report.checks.icrc3_archives_lists_bridge = !!bridgeInList;
+      if (bridgeInList) {
+        // The bridge's range must start at 0. Its end equals N-1.
+        report.checks.icrc3_bridge_starts_at_0 = bridgeInList.start === 0n;
+        icrc3Report.bridge_end = bridgeInList.end.toString();
+      }
+
+      // -------- check C: three-tier walk straddling [N-2, N+5]
+      // pick an 8-block window that spans both pre-N (bridge) and post-N (rust)
+      const NB = N;
+      if (NB > 2n) {
+        const start = NB - 2n;
+        const args = [{ start, length: 8n }];
+        const respWalk = await ledger.icrc3_get_blocks(args);
+        icrc3Report.walk_inline_blocks = respWalk.blocks.length;
+        icrc3Report.walk_archived_callbacks = respWalk.archived_blocks.length;
+        const walked = await walkAndCollect(IDL, await localAgent(id), args, respWalk);
+        icrc3Report.walk_collected = walked.length;
+        icrc3Report.walk_ids = walked.map((b) => b.id.toString());
+        // Ids must form the contiguous run [start..start+8).
+        const idsBigInt = walked.map((b) => BigInt(b.id));
+        const contiguous = idsBigInt.length > 0 && idsBigInt.every(
+          (id, i) => id === start + BigInt(i),
+        );
+        report.checks.icrc3_three_tier_contiguous = contiguous;
+        // We must have seen at least one historical (pre-N) row and at least
+        // one post-N row in this single walk.
+        const sawPreN = idsBigInt.some((id) => id < NB);
+        const sawPostN = idsBigInt.some((id) => id >= NB);
+        report.checks.icrc3_three_tier_straddles = sawPreN && sawPostN;
+      } else {
+        log(`[icrc3] N=${NB} too small for three-tier walk; skipping`);
+        report.checks.icrc3_three_tier_contiguous = true;
+        report.checks.icrc3_three_tier_straddles = true;
+      }
+    } catch (e) {
+      log(`[icrc3] walk threw partway through: ${e?.stack || e}`);
+      icrc3Report.error = String(e?.message || e);
+      // Only mark unset checks as false; leave earlier successes intact so
+      // operators can see which step actually broke.
+      const keys = [
+        "icrc3_first5_via_bridge",
+        "icrc3_first5_phash_null",
+        "icrc3_first5_btypes_valid",
+        "icrc3_archives_lists_bridge",
+        "icrc3_three_tier_contiguous",
+        "icrc3_three_tier_straddles",
+      ];
+      for (const k of keys) {
+        if (typeof report.checks[k] === "undefined") report.checks[k] = false;
+      }
+    }
+    report.icrc3 = icrc3Report;
+  } else {
+    log(`[icrc3] no bridge wired in deploy — skipping continuity checks`);
+  }
+
   const pass = Object.values(report.checks).every(Boolean);
   report.pass = pass;
   writeFileSync(
@@ -196,6 +371,107 @@ async function main() {
     `unpause=${report.checks.unpause_ok} xfer_ok=${report.checks.transfer_after_unpause} ` +
     `holders=${report.holders_checked} mismatches=${report.mismatches.length}`);
   process.exit(pass ? 0 : 1);
+}
+
+// ICRC-3 helpers. ICRC3Value is a Variant; candid decoders give us tagged
+// objects like { Map: [...] } / { Text: "1mint" } / { Nat: 5n } / { Blob: ... }.
+
+function hasField(blockMap, field) {
+  if (!("Map" in blockMap)) return false;
+  return blockMap.Map.some(([k]) => k === field);
+}
+function getField(blockMap, field) {
+  if (!("Map" in blockMap)) return undefined;
+  const entry = blockMap.Map.find(([k]) => k === field);
+  return entry ? entry[1] : undefined;
+}
+function mapField(blockMap, field) {
+  const v = getField(blockMap, field);
+  if (!v) return undefined;
+  if ("Text" in v) return v.Text;
+  if ("Nat" in v) return v.Nat.toString();
+  if ("Int" in v) return v.Int.toString();
+  if ("Blob" in v) return Buffer.from(v.Blob).toString("hex");
+  return null;
+}
+
+/// Walk a GetBlocksResult through all `archived_blocks` callbacks (one level;
+/// the bridge declares itself terminal). Returns the union of inline `blocks`
+/// + every recursive `blocks` from each callback. Ordering is by callback
+/// dispatch order then ICRC-3 BlockWithId id, but we sort by id at the end
+/// for deterministic comparison.
+///
+/// @dfinity/agent decodes a Func reference as `[Principal, methodName]`, not
+/// as a JS function, so we manually re-bind each callback to an actor and
+/// invoke it.
+async function walkAndCollect(IDL, agent, origArgs, resp) {
+  const collected = [...resp.blocks];
+  for (const arch of resp.archived_blocks) {
+    const [calleePrincipal, methodName] = arch.callback;
+    // Build a one-method service IDL matching the callback signature. Use
+    // `query` to match the rust archive's signature; the bridge (composite)
+    // is reachable through the same ingress path.
+    const cbTypes = icrc3Types(IDL);
+    const cbIdl = ({ IDL: I }) =>
+      I.Service({
+        [methodName]: I.Func(
+          [I.Vec(cbTypes.GetBlocksArg)],
+          [cbTypes.GetBlocksResult],
+          ["query"],
+        ),
+      });
+    const cbActor = Actor.createActor(cbIdl, {
+      agent,
+      canisterId: calleePrincipal,
+    });
+    const sub = await cbActor[methodName](arch.args);
+    // Recurse one more level: the rust spawned archive can in principle have
+    // further archived_blocks, though in our setup neither does. Keep it
+    // shallow (single level) to avoid runaway in case of an archive chain.
+    for (const b of sub.blocks) collected.push(b);
+  }
+  collected.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  return collected;
+}
+
+/// Derive N (the bridge chain cutoff) from the bridge's get_layout(). Pulls
+/// the bridge id from out/orchestrator_deploy.json, queries the bridge, and
+/// returns `last_index + 1`. Falls back to the passed log_length on failure
+/// (which is the wrong number — chain_length includes post-N blocks — but
+/// keeps the test running for a useful diagnostic).
+async function readBridgeCutoff(agent, fallbackLogLength) {
+  try {
+    const summaryPath = "out/orchestrator_deploy.json";
+    if (existsSync(summaryPath)) {
+      const summary = JSON.parse(readFileSync(summaryPath, "utf8"));
+      if (summary?.bridge?.bridge_canister_id) {
+        const bridgeIdl = ({ IDL }) =>
+          IDL.Service({
+            get_layout: IDL.Func(
+              [],
+              [
+                IDL.Record({
+                  legacy_archive_id: IDL.Principal,
+                  archived_end: IDL.Nat,
+                  unarchived_count: IDL.Nat,
+                  last_index: IDL.Nat,
+                }),
+              ],
+              ["query"],
+            ),
+          });
+        const bridgeActor = Actor.createActor(bridgeIdl, {
+          agent,
+          canisterId: Principal.fromText(summary.bridge.bridge_canister_id),
+        });
+        const layout = await bridgeActor.get_layout();
+        return BigInt(layout.last_index) + 1n; // N = last_index + 1
+      }
+    }
+  } catch (e) {
+    log(`[icrc3] readBridgeCutoff fell back: ${e?.message || e}`);
+  }
+  return BigInt(fallbackLogLength);
 }
 
 // Best-effort reverse lookup of a dfx identity for a principal (so we can

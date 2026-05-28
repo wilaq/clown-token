@@ -177,6 +177,58 @@ real holder count exceeds the single-shot ceiling, the migration needs a
 before committing to a path. The orchestrator hard-fails with guidance rather
 than silently truncating.
 
+### Block-index continuity via an archive bridge (optional)
+
+The default migration starts the rust ledger's chain at index 0 — the legacy
+motoko archive `tgok4-haaaa-aaaal-ajl2a-cai` keeps serving its 232 286 historical
+txs as a separate read-only canister, but the new ledger's `icrc3_get_blocks(0,
+...)` returns the post-migration mint blocks, not the historical ones.
+
+To get **block-index continuity** instead — where `icrc3_get_blocks(K, L)` for
+`K < N` transparently returns the historical txs — wire up the
+`clown_archive_bridge` canister via the orchestrator's optional `bridge_*` init
+fields. Then:
+
+| index range | served by | hash chain |
+|---|---|---|
+| `[0, K-1]` (= 232 286 mainnet txs) | bridge forwards to `tgok4-…` | `phash = null` (no chain crypto across the bridge) |
+| `[K, N-1]` (= ~1 405 mainnet txs) | bridge serves from baked-in unarchived buffer | `phash = null` |
+| `[N, ∞)` (post-migration) | rust ledger local + its own auto-spawned archive | proper hash chain among themselves |
+
+**Three permanent caveats** voters must understand if this path is chosen:
+
+1. **Block `N` has `phash = null`.** The cryptographic chain restarts at index
+   N. Verifiers that require an unbroken hash chain from index 0 see a
+   discontinuity here. There is no fix — the motoko archive doesn't store
+   ICRC-3-compatible hashes, so they cannot be reconstructed.
+2. **Historical blocks `[0, N-1]` also have `phash = null`.** ICRC-3 clients
+   walking back from a recent block can hash-verify down to index N; below N
+   is unverifiable but at least readable.
+3. **The historical archive `tgok4-…` becomes an immutable read-only dependency
+   of the new ledger.** If it runs out of cycles or is deleted, the bridge's
+   `[0, K-1]` range returns errors. SNS proposal #3 should explicitly retain
+   it as a controlled dependency and ensure cycle top-ups.
+
+Implementation: the rust ledger gains an `external_archives : opt vec
+ExternalArchiveEntry` init arg ([RUST_CUSTOM_QUERIES_PATCH.md](RUST_CUSTOM_QUERIES_PATCH.md))
+and the orchestrator gains a `Bridging` phase between SettingReadonly and
+Snapshotting that:
+
+1. Reads `N = get_total_tx`, `K = get_archive_stored_txs`, `tgok4_id =
+   get_archive` off the (now-frozen) source.
+2. Pages `get_transactions(K, N-K)` in 1 000-tx chunks to gather the live
+   buffer.
+3. `install_code(Reinstall)` on a pre-allocated bridge canister with init
+   `{legacy_archive_id = tgok4_id; archived_end = K-1; unarchived_buffer = …}`.
+4. In the next phase (`Installing`), splices
+   `external_archives = [{bridge_id, 0, N-1}]` into the rust ledger init args.
+
+End-to-end validated locally by `scripts/15_synthetic_history_rehearsal.sh`
+(2 500 mock-tgok4 txs + 500 baked buffer = N=3 000 cutoff, 60 holders, rust
+archive trigger lowered to 50). The full ICRC-3 three-tier walk (bridge tier
++ rust auto-spawned archive tier + local tier in one response) passes; see
+`out/post_migration_report.json` `.icrc3` after a run.
+
 ### Secondary functions
 The rust ledger is a standards **superset** (ICRC-1/2/3/10/21/103/106). It keeps
 `icrc1_metadata` (logo), `get_transactions`, and the ICRC-3 block/archive APIs.
@@ -236,3 +288,32 @@ The two independent supply stop-gates (snapshot `summed == live supply` on the
 motoko side, `imported_so_far == expected_total_supply` on the rust side at
 `finalize_migration`) both held. Re-run any time with
 `make migration-clean && make migration-rehearse`.
+
+### Block-index continuity rehearsal — ✅ PASS (synthetic 3 000-tx history + three-tier walk)
+
+A `bash scripts/15_synthetic_history_rehearsal.sh` run (profile: 2 500 mock-tgok4 +
+500 baked buffer = N=3 000, 60 holders, rust ledger `trigger_threshold=50`,
+`ARCHIVE_CYCLES=5T`) drove the full pipeline through `Bridging` and verified:
+
+- **Orchestrator** — `Idle → SettingReadonly → Bridging → Snapshotting →
+  Installing → Importing → Finalizing → Verifying → Done`. `verify_phase`
+  asserted `icrc3_get_blocks.log_length = N + holders = 3060`.
+- **Bridge tier** — `icrc3_get_blocks([{start=0, length=5}])` returned 5
+  historical blocks via the bridge's `archived_blocks` callback. Each block:
+  `phash` absent, `btype ∈ {"1mint", "1burn", "1xfer"}`, `id ∈ [0, 4]`.
+- **Rust auto-spawned archive** — `icrc3_get_archives` listed **two**
+  archives: the bridge at `[0, 2999]` and a rust-spawned node at `[3000,
+  3049]`. The post-unpause transfer triggered `archive_blocks` which spawned
+  the new node (bridge's `remaining_capacity() = 0` made it
+  "full", so the rust ledger created a fresh node for the post-N blocks).
+- **Three-tier walk** — `icrc3_get_blocks([{start=2998, length=8}])` resolved
+  through both archived_blocks callbacks (bridge for [2998, 2999], rust
+  archive for [3000, 3005]); 8 contiguous block ids `[2998..3005]` reassembled
+  on the client; the walk straddles N correctly.
+
+All 17 verifier checks green: `balances supply logo icrc3 paused locked
+import_locked pause_rejects unpause xfer_ok icrc3_first5_via_bridge
+icrc3_first5_phash_null icrc3_first5_btypes_valid icrc3_archives_lists_bridge
+icrc3_bridge_starts_at_0 icrc3_three_tier_contiguous icrc3_three_tier_straddles`.
+
+Source-of-truth report: `out/post_migration_report.json` (post a `bash scripts/15_synthetic_history_rehearsal.sh` run).

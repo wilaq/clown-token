@@ -52,6 +52,17 @@ const ARCHIVE_CYCLES = process.env.ARCHIVE_CYCLES || "1000000000000";
 const PAGE_SIZE = parseInt(process.env.PAGE_SIZE || "5000", 10);
 const WITH_CYCLES = process.env.WITH_CYCLES || "10000000000000"; // 10 T
 
+// (Block-index-continuity) When WITH_BRIDGE=1, this script:
+//   1. dfx canister create clown_archive_bridge (idempotent)
+//   2. transfers the bridge's sole controller to the orchestrator (so the
+//      orchestrator can install_code on it during its Bridging phase)
+//   3. reads vendor/clown_archive_bridge.wasm.gz into bridge_wasm_module
+//   4. passes bridge_canister_id + bridge_wasm_module into the orchestrator
+//      init record.
+// When unset, the orchestrator runs the original (no-bridge) flow.
+const WITH_BRIDGE = process.env.WITH_BRIDGE === "1";
+const BRIDGE_WASM_PATH = "vendor/clown_archive_bridge.wasm.gz";
+
 async function main() {
   // Prefer the CLOWN-patched ledger (adds pause + chunked import_balances +
   // finalize_migration + custom queries — required by the new flow). Fall
@@ -69,7 +80,11 @@ async function main() {
   log(`target ledger wasm: ${wasmPath}`);
 
   const minter = loadDfxIdentity("minter");
-  const sourceCanisterId = dfxCanisterId("icrc1", "local");
+  // SOURCE_CANISTER_NAME lets the synthetic-history rehearsal target a mock
+  // (mock_source_clown) instead of the real icrc1 canister. Default keeps the
+  // existing flow working untouched.
+  const sourceCanisterName = process.env.SOURCE_CANISTER_NAME || "icrc1";
+  const sourceCanisterId = dfxCanisterId(sourceCanisterName, "local");
 
   // Query the source ledger for its live, authoritative parameters. (D2) We
   // capture symbol/name/fee/decimals and metadata FROM THE SOURCE rather than
@@ -118,6 +133,28 @@ async function main() {
   log(`source: ${sourceCanisterId.toText()}`);
   log(`source icrc1_total_supply: ${expectedSupply} (checkpoint armed: ${armCheckpoint})`);
 
+  // ---- bridge pre-allocation (block-index continuity) ----
+  let bridgeCanisterId = null;
+  let bridgeWasmBytes = null;
+  if (WITH_BRIDGE) {
+    if (!existsSync(BRIDGE_WASM_PATH)) {
+      log(`ERROR: WITH_BRIDGE=1 but ${BRIDGE_WASM_PATH} missing — build it via 'moc -c canisters/clown_archive_bridge/Bridge.mo -o .out/bridge.wasm && gzip -k .out/bridge.wasm && cp .out/bridge.wasm.gz vendor/clown_archive_bridge.wasm.gz'`);
+      process.exit(1);
+    }
+    bridgeWasmBytes = new Uint8Array(readFileSync(BRIDGE_WASM_PATH));
+    // Create the bridge canister id up-front so we can pass it into the
+    // orchestrator's init record. Idempotent.
+    try {
+      execSync(`dfx canister create clown_archive_bridge --no-wallet`, {
+        stdio: "inherit",
+      });
+    } catch {}
+    bridgeCanisterId = dfxCanisterId("clown_archive_bridge", "local");
+    log(`bridge canister id: ${bridgeCanisterId.toText()} (wasm ${bridgeWasmBytes.byteLength} B)`);
+  } else {
+    log(`bridge: disabled (set WITH_BRIDGE=1 to enable block-index continuity)`);
+  }
+
   // Build the orchestrator's InitArgs (Candid value).
   const wasmBytes = new Uint8Array(readFileSync(wasmPath));
   const initRecord = {
@@ -149,6 +186,8 @@ async function main() {
     expected_controller: expectedController,
     page_size: [PAGE_SIZE],
     max_install_arg_bytes: [],
+    bridge_wasm_module: bridgeWasmBytes ? [bridgeWasmBytes] : [],
+    bridge_canister_id: bridgeCanisterId ? [bridgeCanisterId] : [],
   };
 
   // Define the orchestrator's InitArgs IDL inline so we can encode it.
@@ -193,6 +232,8 @@ async function main() {
       expected_controller: IDL.Opt(IDL.Principal),
       page_size: IDL.Opt(IDL.Nat32),
       max_install_arg_bytes: IDL.Opt(IDL.Nat64),
+      bridge_wasm_module: IDL.Opt(IDL.Vec(IDL.Nat8)),
+      bridge_canister_id: IDL.Opt(IDL.Principal),
     });
   };
 
@@ -219,6 +260,23 @@ async function main() {
   const orchId = dfxCanisterId("migration_orchestrator", "local");
   log(`migration_orchestrator id: ${orchId.toText()}`);
 
+  // Transfer bridge controllership to the orchestrator. The orchestrator
+  // calls install_code on the bridge during its Bridging phase, which
+  // requires it to be a controller. We also keep the current dfx identity as
+  // a co-controller so post-mortem inspection / cleanup remains possible
+  // (the orchestrator never modifies bridge controllers itself, so this is
+  // safe). Idempotent.
+  if (WITH_BRIDGE && bridgeCanisterId) {
+    const dfxPrincipal = dfxControllerPrincipal();
+    execSync(
+      `dfx canister update-settings ${bridgeCanisterId.toText()} --add-controller ${orchId.toText()}`,
+      { stdio: "inherit" },
+    );
+    log(
+      `bridge controllers now include orchestrator ${orchId.toText()} and dfx identity ${dfxPrincipal.toText()}`,
+    );
+  }
+
   writeFileSync(
     "out/orchestrator_deploy.json",
     JSON.stringify(
@@ -236,6 +294,13 @@ async function main() {
         expected_total_supply: expectedSupply.toString(),
         page_size: PAGE_SIZE,
         init_args_bytes: encoded.byteLength,
+        bridge: WITH_BRIDGE
+          ? {
+              bridge_canister_id: bridgeCanisterId.toText(),
+              bridge_wasm_path: BRIDGE_WASM_PATH,
+              bridge_wasm_bytes: bridgeWasmBytes.byteLength,
+            }
+          : null,
       },
       null,
       2,

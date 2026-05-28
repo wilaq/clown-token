@@ -1,13 +1,46 @@
+diff --git a/rs/ledger_suite/common/ledger_canister_core/src/archive.rs b/rs/ledger_suite/common/ledger_canister_core/src/archive.rs
+index 658e448..90a2f6b 100644
+--- a/rs/ledger_suite/common/ledger_canister_core/src/archive.rs
++++ b/rs/ledger_suite/common/ledger_canister_core/src/archive.rs
+@@ -106,7 +106,8 @@ pub trait ArchiveCanisterWasm {
+ #[serde(bound = "")]
+ pub struct Archive<Rt: Runtime, Wasm: ArchiveCanisterWasm> {
+     // List of Archive Nodes.
+-    nodes: Vec<CanisterId>,
++    // CLOWN-patch: pub so the ledger can pre-seed external archives at install.
++    pub nodes: Vec<CanisterId>,
+ 
+     pub controller_id: PrincipalId,
+ 
+@@ -124,7 +125,8 @@ pub struct Archive<Rt: Runtime, Wasm: ArchiveCanisterWasm> {
+     // To facilitate lookup by index we will keep track of the number of Blocks
+     // stored in each archive. We store an inclusive range [from, to]. Thus,
+     // the range [0..9] means we store 10 blocks with indices from 0 to 9.
+-    nodes_block_ranges: Vec<(u64, u64)>,
++    // CLOWN-patch: pub so the ledger can pre-seed external archives at install.
++    pub nodes_block_ranges: Vec<(u64, u64)>,
+ 
+     // Maximum amount of data that can be stored in an Archive Node canister.
+     pub node_max_memory_size_bytes: u64,
+@@ -133,7 +135,8 @@ pub struct Archive<Rt: Runtime, Wasm: ArchiveCanisterWasm> {
+     pub max_message_size_bytes: u64,
+ 
+     /// How many blocks have been sent to the archive.
+-    num_archived_blocks: u64,
++    // CLOWN-patch: pub so the ledger can pre-seed external archives at install.
++    pub num_archived_blocks: u64,
+ 
+     /// The number of blocks which, when exceeded, will trigger an archiving
+     /// operation.
 diff --git a/rs/ledger_suite/icrc1/ledger/ledger.did b/rs/ledger_suite/icrc1/ledger/ledger.did
-index 7cb5f71..5960d3e 100644
+index 7cb5f71..567ec3e 100644
 --- a/rs/ledger_suite/icrc1/ledger/ledger.did
 +++ b/rs/ledger_suite/icrc1/ledger/ledger.did
-@@ -117,8 +117,22 @@ type InitArgs = record {
+@@ -117,9 +117,40 @@ type InitArgs = record {
      controller_id : principal;
      more_controller_ids : opt vec principal
    };
 -  index_principal : opt principal
--};
 +  index_principal : opt principal;
 +  // ---------- CLOWN migration fields (clown_custom_queries.patch) ----------
 +  // None ⇒ stock behaviour; orchestrator passes Some true so transfers are
@@ -19,15 +52,33 @@ index 7cb5f71..5960d3e 100644
 +  // Declared snapshot sum; finalize_migration hard-fails if Some(n) and
 +  // imported_so_far != n. None ⇒ skip the equality check.
 +  expected_total_supply : opt nat;
++  // Pre-seed the archive registry with external archive canisters covering
++  // inclusive [start..=end] block index ranges. Used by the CLOWN migration
++  // to point this ledger at a bridge canister that fronts the historical
++  // motoko archive — `icrc3_get_blocks` reads for any index in a pre-seeded
++  // range are transparently delegated to that bridge via the standard ICRC-3
++  // archive callback. Ranges must start at 0 and be contiguous + non-
++  // overlapping. The first locally-written block gets index `total_external`.
++  // None / empty ⇒ stock behaviour (no external archives, chain starts at 0).
++  external_archives : opt vec ExternalArchiveEntry;
 +};
 +
++// One pre-seeded archive range: blocks [start..=end] live at `canister_id`,
++// reached via the standard ICRC-3 `icrc3_get_blocks` callback.
++type ExternalArchiveEntry = record {
++  canister_id : principal;
++  start : nat64;
++  end : nat64;
+ };
+ 
 +// Loading ↔ Locked is one-way: no API in this canister flips Locked back to
 +// Loading. import_balances traps in Locked.
 +type MigrationPhase = variant { Loading; Locked };
- 
++
  type ChangeFeeCollector = variant {
    Unset;
-@@ -229,6 +243,17 @@ type Transaction = record {
+   SetTo : Account
+@@ -229,6 +260,17 @@ type Transaction = record {
    transfer : opt Transfer
  };
  
@@ -45,7 +96,7 @@ index 7cb5f71..5960d3e 100644
  type FeeCollector = record {
    caller : opt principal;
    fee_collector : opt Account;
-@@ -550,6 +575,21 @@ type GetIndexPrincipalError = variant {
+@@ -550,6 +592,21 @@ type GetIndexPrincipalError = variant {
  
  service : (ledger_arg : LedgerArg) -> {
    archives : () -> (vec ArchiveInfo) query;
@@ -68,20 +119,30 @@ index 7cb5f71..5960d3e 100644
    get_blocks : (GetBlocksArgs) -> (GetBlocksResponse) query;
    get_data_certificate : () -> (DataCertificate) query;
 diff --git a/rs/ledger_suite/icrc1/ledger/src/lib.rs b/rs/ledger_suite/icrc1/ledger/src/lib.rs
-index 5d6cb33..791493c 100644
+index 5d6cb33..6136f41 100644
 --- a/rs/ledger_suite/icrc1/ledger/src/lib.rs
 +++ b/rs/ledger_suite/icrc1/ledger/src/lib.rs
-@@ -185,6 +185,9 @@ impl InitArgsBuilder {
+@@ -5,7 +5,7 @@ use candid::{
+     CandidType, Principal,
+     types::number::{Int, Nat},
+ };
+-use ic_base_types::PrincipalId;
++use ic_base_types::{CanisterId, PrincipalId};
+ use ic_canister_log::{Sink, log};
+ use ic_certification::{
+     HashTree,
+@@ -185,6 +185,10 @@ impl InitArgsBuilder {
              max_memo_length: None,
              feature_flags: None,
              index_principal: None,
 +            paused: None,
 +            migration_loader: None,
 +            expected_total_supply: None,
++            external_archives: None,
          })
      }
  
-@@ -275,6 +278,45 @@ pub struct InitArgs {
+@@ -275,6 +279,65 @@ pub struct InitArgs {
      pub max_memo_length: Option<u16>,
      pub feature_flags: Option<FeatureFlags>,
      pub index_principal: Option<Principal>,
@@ -105,6 +166,26 @@ index 5d6cb33..791493c 100644
 +    /// partial loads).
 +    #[serde(default)]
 +    pub expected_total_supply: Option<Nat>,
++    /// Pre-seed the archive registry with one or more EXTERNAL archive
++    /// canisters covering an inclusive block-index range each. Used by the
++    /// CLOWN migration to point the ledger at a bridge canister that fronts
++    /// the historical motoko archive — the new ledger's `icrc3_get_blocks`
++    /// transparently delegates indices `[start..=end]` reads to the bridge
++    /// via the standard ICRC-3 archive-callback mechanism, while its own
++    /// chain starts at `max(end) + 1`. Ranges MUST start at 0 and be
++    /// contiguous + non-overlapping. None / empty ⇒ stock behaviour (empty
++    /// archive, chain starts at 0).
++    #[serde(default)]
++    pub external_archives: Option<Vec<ExternalArchiveEntry>>,
++}
++
++/// One pre-seeded archive range: `[start..=end]` lives at `canister_id`,
++/// reached via the standard ICRC-3 `icrc3_get_blocks` callback.
++#[derive(CandidType, Deserialize, Clone, Debug, Eq, PartialEq, Serialize)]
++pub struct ExternalArchiveEntry {
++    pub canister_id: Principal,
++    pub start: u64,
++    pub end: u64,
 +}
 +
 +#[derive(Clone, Eq, PartialEq, Debug, CandidType, Deserialize, Serialize, Default)]
@@ -127,7 +208,7 @@ index 5d6cb33..791493c 100644
  }
  
  #[derive(Clone, Eq, PartialEq, Debug, CandidType, Deserialize)]
-@@ -590,6 +632,18 @@ pub struct Ledger {
+@@ -590,6 +653,18 @@ pub struct Ledger {
  
      #[serde(default = "wasm_token_type")]
      pub token_type: String,
@@ -146,17 +227,27 @@ index 5d6cb33..791493c 100644
  }
  
  #[derive(Clone, Eq, PartialEq, Debug, CandidType, Deserialize, Serialize)]
-@@ -683,6 +737,9 @@ impl Ledger {
+@@ -683,6 +758,10 @@ impl Ledger {
              max_memo_length,
              feature_flags,
              index_principal,
 +            paused,
 +            migration_loader,
 +            expected_total_supply,
++            external_archives,
          }: InitArgs,
          now: TimeStamp,
      ) -> Self {
-@@ -716,6 +773,20 @@ impl Ledger {
+@@ -708,7 +787,7 @@ impl Ledger {
+             token_symbol,
+             token_name,
+             decimals: decimals.unwrap_or_else(default_decimals),
+-            metadata: map_metadata_or_trap(metadata, true, sink), // require_valid=true for init
++            metadata: map_metadata_or_trap(metadata, true, sink.clone()), // require_valid=true for init
+             max_memo_length: max_memo_length.unwrap_or(DEFAULT_MAX_MEMO_LENGTH),
+             feature_flags: feature_flags.unwrap_or_default(),
+             maximum_number_of_accounts: 0,
+@@ -716,6 +795,20 @@ impl Ledger {
              ledger_version: LEDGER_VERSION,
              index_principal,
              token_type: wasm_token_type(),
@@ -177,6 +268,85 @@ index 5d6cb33..791493c 100644
          };
  
          if ledger.fee_collector.as_ref().map(|fc| fc.fee_collector) == Some(ledger.minting_account)
+@@ -723,6 +816,78 @@ impl Ledger {
+             ic_cdk::trap("The fee collector account cannot be the same as the minting account");
+         }
+ 
++        // ---------- CLOWN migration: pre-seed the archive registry ----------
++        // If `external_archives` is set, the orchestrator is telling us that
++        // blocks [start..=end] for each entry already live at a foreign canister
++        // (a "bridge" canister that fronts the legacy motoko archive). We push
++        // each entry's id + range into Archive.nodes / nodes_block_ranges and
++        // set num_archived_blocks to the total count. Then the first locally-
++        // written block (e.g. the first import_balances mint) gets logical
++        // index `chain_length() = num_archived_blocks + num_unarchived (0)`,
++        // and the existing icrc3_get_blocks routing in this canister
++        // transparently delegates pre-seed-range reads to the bridge via the
++        // ICRC-3 archive-callback mechanism. `last_hash` stays None so the
++        // first new block is the cryptographic genesis of the new chain
++        // (phash continuity across the migration boundary is impossible — the
++        // legacy archive doesn't have ICRC-3-encoded hashes — and is
++        // documented in the migration runbook).
++        if let Some(externals) = external_archives {
++            if !externals.is_empty() {
++                let mut externals = externals;
++                externals.sort_by_key(|e| e.start);
++                // Ranges MUST start at 0, be contiguous, and non-empty.
++                if externals[0].start != 0 {
++                    ic_cdk::trap("external_archives: first entry must start at index 0");
++                }
++                let mut prev_end: Option<u64> = None;
++                for e in &externals {
++                    if e.end < e.start {
++                        ic_cdk::trap("external_archives: each range must satisfy start <= end");
++                    }
++                    if let Some(p) = prev_end {
++                        if e.start != p + 1 {
++                            ic_cdk::trap(
++                                "external_archives: ranges must be contiguous (no gaps, no overlaps)",
++                            );
++                        }
++                    }
++                    prev_end = Some(e.end);
++                }
++                let total: u64 = externals.iter().map(|e| e.end - e.start + 1).sum();
++                let mut archive_lock = ledger
++                    .blockchain
++                    .archive
++                    .write()
++                    .expect("archive RwLock poisoned during init");
++                let archive = archive_lock
++                    .as_mut()
++                    .expect("Blockchain::new_with_archive always initializes Archive");
++                for e in &externals {
++                    archive.nodes.push(CanisterId::unchecked_from_principal(
++                        PrincipalId::from(e.canister_id),
++                    ));
++                    archive.nodes_block_ranges.push((e.start, e.end));
++                }
++                archive.num_archived_blocks = total;
++                drop(archive_lock);
++                // CRITICAL: Blockchain has its OWN num_archived_blocks counter
++                // (separate from Archive's), and `chain_length()` reads the
++                // Blockchain one — `chain_length = blockchain.num_archived_blocks
++                // + num_unarchived_blocks`. Without bumping this, the first
++                // imported mint would land at index 0 instead of `total`, and
++                // icrc3_get_blocks would report log_length = unarchived_count
++                // only.
++                ledger.blockchain.num_archived_blocks = total;
++                log!(
++                    sink,
++                    "[ledger] pre-seeded archive registry with {} external archive(s), total {} archived blocks; first local block will be at index {}",
++                    externals.len(),
++                    total,
++                    total
++                );
++            }
++        }
++
+         for (account, balance) in initial_balances.into_iter() {
+             let amount = Tokens::try_from(balance.clone()).unwrap_or_else(|e| {
+                 panic!("failed to convert initial balance {balance} to tokens: {e}")
 diff --git a/rs/ledger_suite/icrc1/ledger/src/main.rs b/rs/ledger_suite/icrc1/ledger/src/main.rs
 index e166531..30a19d4 100644
 --- a/rs/ledger_suite/icrc1/ledger/src/main.rs
@@ -437,3 +607,6 @@ index e166531..30a19d4 100644
      let block_idx = icrc2_approve_not_async(ic_cdk::api::caller(), arg)?;
  
      // NB. we need to set the certified data before the first async call to make sure that the
+diff --git a/rs/ledger_suite/icrc1/wasm/ic-icrc1-archive.wasm.gz b/rs/ledger_suite/icrc1/wasm/ic-icrc1-archive.wasm.gz
+index 156f55c..13f1ed7 100644
+Binary files a/rs/ledger_suite/icrc1/wasm/ic-icrc1-archive.wasm.gz and b/rs/ledger_suite/icrc1/wasm/ic-icrc1-archive.wasm.gz differ

@@ -43,6 +43,12 @@ type InitArgs = record {
   expected_total_supply : opt nat;
   // The motoko CLOWN ledger we're migrating from.
   source_canister_id : principal;
+  // OPTIONAL block-index-continuity wiring. When set, the orchestrator runs
+  // an extra `Bridging` phase between SettingReadonly and Snapshotting that
+  // stands up the archive bridge canister (legacy archive + unarchived
+  // buffer) so the new rust ledger's chain begins at index N instead of 0.
+  bridge_wasm_module : opt blob;
+  bridge_canister_id : opt principal;
 };
 type MetadataValue = variant { Int : int; Nat : nat; Blob : blob; Text : text };
 type Phase = variant {
@@ -56,6 +62,11 @@ type Phase = variant {
   Done : record { snapshot_supply : nat; new_supply : nat; holders : nat64 };
   Idle;
   SettingReadonly;
+  // OPTIONAL block-index-continuity phase. Only entered when InitArgs has
+  // bridge_wasm_module + bridge_canister_id set. Pages the source ledger's
+  // in-memory unarchived buffer into state, then installs the bridge
+  // canister with init = {legacy_archive_id; archived_end; unarchived_buffer}.
+  Bridging : record { fetched : nat64 };
   Installing;
   // Single call to the new ledger's `finalize_migration` to lock the
   // import phase (one-way Loading → Locked). Transitions to Verifying.

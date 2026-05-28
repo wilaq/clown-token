@@ -27,6 +27,18 @@
 			"type": "custom",
 			"wasm": "vendor/migration_orchestrator.wasm.gz",
 			"candid": "canisters/migration_orchestrator/migration_orchestrator.did"
+		},
+		"clown_archive_bridge": {
+			"type": "motoko",
+			"main": "canisters/clown_archive_bridge/Bridge.mo"
+		},
+		"mock_tgok4_archive": {
+			"type": "motoko",
+			"main": "canisters/mock_tgok4_archive/MockTgok4.mo"
+		},
+		"mock_source_clown": {
+			"type": "motoko",
+			"main": "canisters/mock_source_clown/MockSource.mo"
 		}
 	},
 	"defaults": {
