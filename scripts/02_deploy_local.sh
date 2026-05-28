@@ -6,11 +6,14 @@
 #   - starts a clean local dfx replica
 #   - creates 10 test identities (alice .. judy) + a 'minter' identity
 #   - deploys the icrc1 canister with --with-cycles WITH_CYCLES
+#   - if MIGRATION_CONTROLLER is set, writes it into the icrc1 init args and
+#     adds that principal to the icrc1 canister's controllers list after deploy.
 #
 # Tunables via env:
-#   WITH_CYCLES   default 300_000_000_000 (300B). Lower it if the spawn doesn't fail.
-#   FEE           default 50_000
-#   MAX_SUPPLY    default 1_000_000_000_0000_0000  (1B at 8 decimals)
+#   WITH_CYCLES           default 300_000_000_000 (300B). Lower it if the spawn doesn't fail.
+#   FEE                   default 50_000
+#   MAX_SUPPLY            default 1_000_000_000_0000_0000  (1B at 8 decimals)
+#   MIGRATION_CONTROLLER  optional principal text; gates the new migration endpoints
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -59,6 +62,13 @@ ALICE_PRINCIPAL=$(dfx --identity alice identity get-principal)
 echo "[02] minter principal: $MINTER_PRINCIPAL"
 
 # 4) Write init args.
+if [[ -n "${MIGRATION_CONTROLLER:-}" ]]; then
+  MIGRATION_FIELD="migration_controller = opt principal \"$MIGRATION_CONTROLLER\";"
+  echo "[02] migration_controller = $MIGRATION_CONTROLLER"
+else
+  MIGRATION_FIELD="migration_controller = null;"
+fi
+
 cat > out/init_local.txt <<EOF
 ( record {
     name = "Insane Clown Protocol";
@@ -84,6 +94,7 @@ cat > out/init_local.txt <<EOF
         }
     );
     advanced_settings = null;
+    $MIGRATION_FIELD
 })
 EOF
 
@@ -119,3 +130,11 @@ EOF
 echo "[02] -> out/deploy_state.json"
 echo "[02] canister id: $CANISTER_ID"
 echo "[02] total_tx=$TOTAL_TX archive=$ARCHIVE_TX supply=$TOTAL_SUPPLY"
+
+# 7) Optionally add the migration controller as a real canister controller, so
+# it can call install_code on this canister during the migration. (Required
+# for migration-test-orchestrated; harmless otherwise.)
+if [[ -n "${MIGRATION_CONTROLLER:-}" ]]; then
+  echo "[02] adding $MIGRATION_CONTROLLER as a controller of icrc1"
+  dfx canister update-settings icrc1 --add-controller "$MIGRATION_CONTROLLER"
+fi

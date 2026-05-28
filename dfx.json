@@ -22,6 +22,11 @@
 			"type": "custom",
 			"wasm": "vendor/icrc1-ledger-official.wasm.gz",
 			"candid": "vendor/ledger.did"
+		},
+		"migration_orchestrator": {
+			"type": "custom",
+			"wasm": "vendor/migration_orchestrator.wasm.gz",
+			"candid": "canisters/migration_orchestrator/migration_orchestrator.did"
 		}
 	},
 	"defaults": {

@@ -2,8 +2,11 @@
         migration-deps migration-fetch migration-verify-hash \
         migration-deploy migration-generate migration-snapshot \
         migration-migrate migration-verify \
+        migration-build-orchestrator migration-deploy-orchestrator \
+        migration-execute \
         migration-test migration-test-drift migration-test-scale \
-        migration-test-realistic migration-clean
+        migration-test-realistic migration-test-orchestrated \
+        migration-clean
 
 # ---------- migration test suite ----------
 # Local end-to-end test: snapshot CLOWN balances -> reinstall onto dfinity rust
@@ -80,6 +83,27 @@ migration-test-realistic: migration-deps migration-fetch
 	    IN_FLIGHT=100 PROGRESS_EVERY=200 node scripts/04_snapshot_balances.mjs && \
 	    WITH_CYCLES=10000000000000 node scripts/05_migrate.mjs && \
 	    IN_FLIGHT=100 PROGRESS_EVERY=200 node scripts/06_verify.mjs
+
+migration-build-orchestrator:
+	bash scripts/00b_build_orchestrator.sh
+
+migration-deploy-orchestrator:
+	node scripts/02b_deploy_orchestrator.mjs
+
+migration-execute:
+	node scripts/07_execute_migration.mjs
+
+# Orchestrated end-to-end profile: deploys both ledger + orchestrator, wires
+# the migration_controller, generates traffic, and drives the migration via
+# the on-canister state machine. ~5-7 min wall time. Output:
+#   out/orchestrated_status.json   final state machine status
+#   out/orchestrator_deploy.json   orchestrator init summary
+#
+# All bootstrap logic lives in scripts/orchestrated_e2e.sh because we need
+# to pre-allocate canister ids on a single replica session (otherwise a
+# `dfx start --clean` inside 02_deploy_local.sh would wipe them).
+migration-test-orchestrated: migration-deps migration-fetch migration-build-orchestrator
+	bash scripts/orchestrated_e2e.sh
 
 migration-clean:
 	rm -rf out/* .dfx

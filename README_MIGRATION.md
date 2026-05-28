@@ -22,8 +22,9 @@ No tx history is preserved — the new ledger starts at block 0 with one synthet
 | **realistic** (`make migration-test-realistic`) | 50 T | 3 000 attempts | 2 510 | **yes** | ~3-4 min | Reproduce mainnet drift; prove migration is robust against it |
 | **drift** (`make migration-test-drift`) | 800 B | 3000 | 10 | partial | ~5 min | Cycle-starvation flavor of drift (canister runs out, not archive fee) |
 | **scale** (`make migration-test-scale`) | 80 T | 100 000 | 10 010 | no | ~30-60 min | Production-realistic scale, no drift (assumes archive-cycle fix) |
+| **orchestrated** (`make migration-test-orchestrated`) | 50 T src + 10 T orch | 100 | ~56 | no | ~1 min | End-to-end test of the on-chain migration orchestrator (the production deliverable) |
 
-All four use the same scripts; only env vars differ. The realistic profile additionally applies `patches/mainnet_archive_cycles_drift.patch` to revert `lib.mo`'s archive-spawn cycle constant from the committed 1 T (the upgrade recommendation) back to the original 200 B (matches the deployed mainnet wasm). The patch is reverted automatically at the end of the run.
+The first four use the same dfx-driven scripts; only env vars differ. The orchestrated profile additionally deploys a rust canister that *drives the migration entirely from on-chain* — this is the canister that Sneed DAO would pass control to via SNS proposal on mainnet. See "Orchestrated migration" below.
 
 ### What the realistic profile actually proves
 
@@ -33,6 +34,68 @@ The mainnet CLOWN ledger has been in perpetual drift since the IC's `create_cani
 - A migration that *snapshots balances* and *seeds them into a fresh ICRC-3 ledger via `initial_balances`* preserves every user's holdings perfectly, without needing to recover the stranded tx history.
 
 The realistic test reproduces this end-to-end in ~3 minutes on a local replica.
+
+## Orchestrated migration (the production deliverable)
+
+The mainnet upgrade plan from the 12-13 May 2026 chat with Frank/Sergei is:
+
+1. Add two endpoints to the existing motoko ledger via SNS upgrade proposal:
+   - `set_readonly(Bool)` — gated on a stored `migration_controller` principal; flips a stable flag that makes `icrc1_transfer` / `mint` / `burn` reject with `TemporarilyUnavailable`.
+   - `list_balances(Nat, Nat)` — paginated dump of (Account, Balance) pairs.
+   The upgrade arg also sets `migration_controller` to the orchestrator canister id.
+2. Pass control of the CLOWN ledger canister to a migration orchestrator canister.
+3. Call `orchestrator.execute_all()` from Sneed DAO. The orchestrator:
+   - Calls `source.set_readonly(true)` (freezes transfers).
+   - Paginates `source.list_balances(...)` to build a snapshot.
+   - Calls `aaaaa-aa.install_code(mode=reinstall, wasm=ic-icrc1-ledger.wasm, init={...snapshot})` on the source canister.
+   - Verifies the new ledger's `icrc1_total_supply` and samples per-holder balances.
+4. Hand control back to Sneed DAO.
+
+The two ledger-side changes live on a dedicated `migration-endpoints` branch (clean diff for proposal review). The orchestrator lives at [canisters/migration_orchestrator/](canisters/migration_orchestrator/) (rust, ic-cdk 0.16). The orchestrator's state machine is `Idle → SettingReadonly → Snapshotting → Installing → Verifying → Done`, all observable via `get_status()`.
+
+To exercise the full flow locally:
+
+```
+make migration-test-orchestrated
+```
+
+Final stdout when it works:
+```
+[orchestrator] PASS holders=56 snapshot_supply=1000549999997900000 new_supply=1000549999997900000
+```
+
+After this completes, the canister at the *source* id is no longer the motoko ledger — it's the dfinity rust `ic-icrc1-ledger` with all 56 holder balances seeded via `initial_balances`. Verify with:
+
+```
+dfx canister call icrc1 icrc1_total_supply           # should match the source's pre-migration supply
+dfx canister call icrc1 icrc3_supported_block_types  # returns the ICRC-3 block-type list
+```
+
+### Bootstrap sequence
+
+`scripts/orchestrated_e2e.sh` handles the canister-id bootstrap problem: the source ledger's `migration_controller` init arg needs the orchestrator's principal, but dfx allocates ids on `canister create`. We pre-allocate both ids on the same fresh replica session, then install with the right cross-references:
+
+1. `dfx start --clean`
+2. `dfx canister create icrc1` (gets id $A$)
+3. `dfx canister create migration_orchestrator` (gets id $B$)
+4. Install icrc1 with `migration_controller = $B$`
+5. Install migration_orchestrator with `source_canister_id = $A$`
+6. `dfx canister update-settings icrc1 --add-controller $B$` (so the orchestrator can call `install_code` on icrc1 later)
+7. Generate test traffic + `dfx canister call migration_orchestrator execute_all`
+
+For an SNS-driven mainnet migration the equivalent of step 6 is the SNS proposal that adds the orchestrator as a controller of the CLOWN ledger.
+
+### Orchestrator candid surface
+
+See [canisters/migration_orchestrator/migration_orchestrator.did](canisters/migration_orchestrator/migration_orchestrator.did). Highlights:
+
+- `get_status() -> Status query` — readable by anyone. Returns current Phase + log.
+- `get_snapshot_page(start, limit) -> [(Account, Nat)] query` — operator audit before allowing Installing.
+- `execute_phase() -> (variant { Ok : Phase; Err : text })` — single-step state machine, controller-only.
+- `execute_all() -> (variant { Ok : Status; Err : text })` — run all phases, controller-only.
+- `abort_and_restore_source() -> (variant { Ok; Err : text })` — re-enable writes on source if migration is aborted *before* Installing.
+
+The orchestrator caches its state across upgrades (`pre_upgrade` / `post_upgrade` use `ic_cdk::storage::stable_save/restore`), so its own wasm can be upgraded mid-migration without losing the snapshot.
 
 ## Prereqs
 

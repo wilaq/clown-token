@@ -1,0 +1,82 @@
+type Account = record { owner : principal; subaccount : opt blob };
+type ArchiveOptions = record {
+  num_blocks_to_archive : nat64;
+  max_transactions_per_response : opt nat64;
+  trigger_threshold : nat64;
+  more_controller_ids : opt vec principal;
+  max_message_size_bytes : opt nat64;
+  cycles_for_archive_creation : opt nat64;
+  node_max_memory_size_bytes : opt nat64;
+  controller_id : principal;
+};
+type FeatureFlags = record { icrc2 : bool };
+type InitArgs = record {
+  // Number of (account, balance) rows per `list_balances` call.
+  // Default 5000 if you pass None.
+  page_size : opt nat32;
+  // The Init record for the target ledger, with `initial_balances = vec {}`.
+  // At Install time we splice the snapshot in.
+  target_init_template : TargetInitTemplate;
+  // The gzipped wasm of the dfinity rust icrc-ledger. Embedded directly in
+  // the orchestrator's init args so the SNS proposal can audit exactly
+  // which wasm bytes will be installed.
+  target_wasm_module : blob;
+  // Sanity checkpoint: the orchestrator refuses to proceed if the
+  // snapshot sum disagrees with this value. Set by the deployer from
+  // `icrc1_total_supply` immediately before scheduling the migration.
+  expected_total_supply : nat;
+  // The motoko CLOWN ledger we're migrating from.
+  source_canister_id : principal;
+};
+type MetadataValue = variant { Int : int; Nat : nat; Blob : blob; Text : text };
+type Phase = variant {
+  Failed : record { error : text; stage : text };
+  Done : record { snapshot_supply : nat; new_supply : nat; holders : nat64 };
+  Idle;
+  SettingReadonly;
+  Installing;
+  Snapshotting : record { rows_so_far : nat64; offset : nat64 };
+  Verifying : record { sampled : nat64; mismatches : nat64 };
+};
+type Result = variant { Ok; Err : text };
+type Result_1 = variant { Ok : Status; Err : text };
+type Result_2 = variant { Ok : Phase; Err : text };
+type Status = record {
+  holders_snapshotted : nat64;
+  phase : Phase;
+  last_log : text;
+  source_canister_id : principal;
+};
+// Mirror of the rust icrc-ledger's `Init` record, minus `initial_balances`
+// (which the orchestrator splices in from the snapshot).
+type TargetInitTemplate = record {
+  decimals : opt nat8;
+  token_symbol : text;
+  transfer_fee : nat;
+  metadata : vec record { text; MetadataValue };
+  minting_account : Account;
+  fee_collector_account : opt Account;
+  archive_options : ArchiveOptions;
+  max_memo_length : opt nat16;
+  index_principal : opt principal;
+  token_name : text;
+  feature_flags : opt FeatureFlags;
+};
+service : (InitArgs) -> {
+  // Emergency: re-enable writes on the source ledger. Only callable before
+  // Installing (after install_code, the old wasm is gone and "abort" is moot).
+  abort_and_restore_source : () -> (Result);
+  // Run every phase in sequence. Resumes from the last successful checkpoint
+  // (e.g. if Snapshotting was interrupted mid-way, calling execute_all again
+  // will continue from the saved offset). Halts on Failed.
+  execute_all : () -> (Result_1);
+  // Idempotent per-phase advance. Calling repeatedly walks the state machine
+  // one step at a time. Useful for the test harness and for human-paced
+  // migrations where each phase wants explicit operator confirmation.
+  execute_phase : () -> (Result_2);
+  // Returns the current snapshot in pages. Useful for off-canister inspection
+  // after Snapshotting completes and before Installing — operator can spot-check
+  // the snapshot before authorising the destructive reinstall.
+  get_snapshot_page : (nat64, nat64) -> (vec record { Account; nat }) query;
+  get_status : () -> (Status) query;
+}

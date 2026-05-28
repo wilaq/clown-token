@@ -1,0 +1,24 @@
+[package]
+name = "migration_orchestrator"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "CLOWN migration orchestrator: snapshots holder balances on the source motoko ledger, reinstalls it onto the dfinity rust icrc-ledger, verifies."
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+candid = "0.10"
+ic-cdk = "0.16"
+ic-cdk-macros = "0.16"
+serde = { version = "1", features = ["derive"] }
+serde_bytes = "0.11"
+num-bigint = "0.4"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
