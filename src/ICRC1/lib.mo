@@ -42,6 +42,7 @@ module {
 
     public type InitArgs = T.InitArgs;
     public type TokenInitArgs = T.TokenInitArgs;
+    public type ListBalancesPage = T.ListBalancesPage;
     public type TokenData = T.TokenData;
     public type MetaDatum = T.MetaDatum;
     public type TxLog = T.TxLog;
@@ -153,19 +154,41 @@ module {
 
     // ---------- migration: balance snapshot ----------
 
-    /// Paginated dump of (account, balance) pairs with a non-zero balance.
-    /// `start` is the offset into the accounts map's iteration order; `limit`
-    /// is the page size capped at 10_000 to keep the response under the 2 MiB
-    /// query-response limit. Returns up to `limit` rows; fewer means the caller
-    /// has reached the end. Zero-balance entries are skipped — the ledger keeps
-    /// keys at balance 0 (Utils.update_balance never deletes), and a fresh
-    /// ICRC-3 ledger should not be seeded with 0-value mints.
+    /// Server-side page-row clamp for list_balances. 5_000 entries × ~70 B
+    /// candid ≈ 350 KB — well under the 2 MB reply ceiling and the per-message
+    /// instruction budget, regardless of caller's `limit`.
+    public let MAX_PAGE_ROWS : Nat = 5_000;
+
+    /// O(n) count of accounts with `balance > 0`. Same iteration the page
+    /// query uses for `total` — separate query is convenient for visibility
+    /// without paying for a page round-trip.
+    public func count_balances(token : T.TokenData) : Nat {
+        var n : Nat = 0;
+        for ((_, balance) in StableTrieMap.entries(token.accounts)) {
+            if (balance > 0) { n += 1 };
+        };
+        n;
+    };
+
+    /// Paginated balance export with a self-describing page. `start` is the
+    /// offset into the non-zero account iteration; the returned `entries`
+    /// contains up to `min(limit, MAX_PAGE_ROWS, remaining)` rows. `total` is
+    /// the count of non-zero accounts at the moment of the call (lets callers
+    /// size buffers + progress-report). `next_offset` is `?(start + returned)`
+    /// when more rows remain, `null` once exhausted (so callers don't have to
+    /// infer "more?" from `entries.size() == limit`). Zero-balance entries are
+    /// filtered — the ledger keeps keys at balance 0 (Utils.update_balance
+    /// never deletes) but a fresh ICRC-3 ledger should not be seeded with
+    /// 0-value mints.
     public func list_balances(
         token : T.TokenData,
         start : Nat,
         limit : Nat,
-    ) : [(T.Account, T.Balance)] {
-        let cap = Nat.min(limit, 10_000);
+    ) : T.ListBalancesPage {
+        // Compute `total` once at the start of the call so it agrees with the
+        // view the page is built from.
+        let total = count_balances(token);
+        let cap = Nat.min(limit, MAX_PAGE_ROWS);
         let nonzero = Iter.filter<(T.EncodedAccount, T.Balance)>(
             StableTrieMap.entries(token.accounts),
             func((_, balance)) = balance > 0,
@@ -173,7 +196,7 @@ module {
         let raw = Iter.toArray(
             Itertools.take(Itertools.skip(nonzero, start), cap)
         );
-        Array.map<(T.EncodedAccount, T.Balance), (T.Account, T.Balance)>(
+        let entries = Array.map<(T.EncodedAccount, T.Balance), (T.Account, T.Balance)>(
             raw,
             func((encoded, balance) : (T.EncodedAccount, T.Balance)) : (T.Account, T.Balance) {
                 switch (Account.decode(encoded)) {
@@ -182,6 +205,9 @@ module {
                 };
             },
         );
+        let returned = Array.size(entries);
+        let next_offset : ?Nat = if (start + returned < total) { ?(start + returned) } else { null };
+        { entries = entries; total = total; next_offset = next_offset };
     };
 
     // ---------- end migration ----------
