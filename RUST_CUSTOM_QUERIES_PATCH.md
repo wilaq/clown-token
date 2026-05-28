@@ -1,9 +1,36 @@
-# Adding CLOWN's custom queries to the dfinity rust ICRC ledger
+# Adding CLOWN's custom queries + migration setup to the dfinity rust ICRC ledger
 
-This is the rust-side half of the custom-query parity work. It re-adds the
-CLOWN motoko ledger's non-standard query methods to dfinity's official
-`ic-icrc1-ledger` so the migrated canister keeps API parity, not just the
-ICRC-1/2/3 surface.
+This is the rust-side half of the migration-fork work. It re-adds the CLOWN
+motoko ledger's non-standard **query** methods so the migrated canister keeps
+API parity (not just the ICRC-1/2/3 surface), AND adds the **migration setup**
+surface the orchestrator drives: a transfer-class pause + a one-shot chunked
+balance-import path + a one-way `Loading → Locked` phase.
+
+Two slices in the same patch:
+
+1. **Custom queries** (parity with the legacy motoko ledger):
+   `get_total_tx`, `get_archive_stored_txs`, `get_archive`, `min_burn_amount`,
+   `get_transaction(i)` returning the legacy `ClownTransaction` shape.
+
+2. **Migration setup**:
+   - `import_balances(vec record { Account; nat }) -> Result<(), text>`: chunked
+     load. Gated by **both** caller (= stored `migration_loader`) **and**
+     `migration_phase == Loading`. Reuses the ledger's existing
+     `apply_transaction` Mint path so each entry emits a real mint block and
+     `total_supply == sum-of-mint-blocks` holds by construction (ICRC-3
+     invariant). MAX_IMPORT_BATCH = 5 000 entries per call (defence in depth).
+   - `finalize_migration() -> Result<(), text>`: asserts
+     `imported_so_far == expected_total_supply` (if the orchestrator declared
+     one at install) and flips `migration_phase` to `Locked`. **No method in
+     this canister flips it back to Loading** — `import_balances` traps
+     forever after.
+   - `set_paused(bool)` (controller-only), `is_paused() query`,
+     `migration_phase() query`. The pause check gates `icrc1_transfer`,
+     `icrc2_approve`, `icrc2_transfer_from` with `TemporarilyUnavailable`.
+   - Three new InitArgs fields drive all of the above:
+     `paused : opt bool` (None ⇒ false), `migration_loader : opt principal`
+     (None ⇒ phase boots already `Locked` — stock behaviour),
+     `expected_total_supply : opt nat`.
 
 ## Apply (the actual patch artifact)
 
@@ -43,30 +70,39 @@ Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 02s
 `libic_icrc1_ledger-*.rmeta` is produced under `target/wasm32-unknown-unknown/debug/deps/`.
 
 A **release build** (`cargo build --release --target wasm32-unknown-unknown -p
-ic-icrc1-ledger`) likewise succeeds in ~55 s and yields `ic-icrc1-ledger.wasm`,
-which `ic-wasm shrink` + `gzip -9` reduces to **812 KB** (vs the upstream
-release's 668 KB; +22 % for the added queries).
+ic-icrc1-ledger`) likewise succeeds in ~13 s on a warm crate cache and yields
+`ic-icrc1-ledger.wasm`, which `ic-wasm shrink` + `gzip -9` reduces to **836 KB**
+(vs the upstream release's 668 KB; +25 % for the added queries + migration
+setup).
 
 That patched wasm was then **dropped into `vendor/icrc1-ledger-official.wasm.gz`
-and the full `make migration-rehearse` re-run end to end**:
+and the full `make migration-rehearse` re-run end to end** with the new
+multi-exporter + paused + chunked-import flow:
 
 ```
-[upgrade] PASS supply=true balances=true logo=true readonly=true controller=true mismatches=0
-[orchestrator] PASS holders=61 snapshot_supply=999999999994300000 new_supply=999999999994300000
-[post-migration] PASS balances=true supply=true logo=true icrc3=true holders=61 mismatches=0
+[upgrade]    PASS supply=true balances=true logo=true readonly=true controller=true exporters=true mismatches=0
+[cross-check] PASS — all 2 exports agree (rows + sum + sha256 + count_balances)
+[orchestrator] PASS holders=61 snapshot_supply=999999999994200000 new_supply=999999999994200000
+[post-migration] PASS balances=true supply=true logo=true icrc3=true
+                paused=true locked=true import_locked=true pause_rejects=true
+                unpause=true xfer_ok=true holders=61 mismatches=0
 ```
 
-And the migrated canister actually serves the new methods:
+So the patched ledger:
 
-| Custom query (on the migrated patched rust ledger, same canister id) | Returns |
-|---|---|
-| `get_total_tx` | `61` (live, one block per migrated holder) |
-| `min_burn_amount` | `10_000` (real mainnet value) |
-| `get_archive_stored_txs` | `0` (fresh — nothing archived yet) |
-| `get_archive` | `null` (no archive spawned yet) |
-| `get_transaction(0)` | `opt record { … }` (first block) |
-| `icrc1_total_supply` | `999_999_999_994_300_000` (matches snapshot) |
-| `icrc1:logo` | present |
+1. Boots into `migration_phase = Loading`, `paused = true`, `migration_loader =
+   orchestrator` (verified by `is_paused()` and `migration_phase()`).
+2. Accepts `import_balances` from the loader during Loading; rejects every
+   other caller; rejects oversize batches.
+3. Locks via `finalize_migration` (asserts `imported_so_far ==
+   expected_total_supply`). Subsequent `import_balances` returns `Err`.
+4. Rejects transfers with `TemporarilyUnavailable` while paused; serves
+   `icrc1_balance_of`/`icrc1_metadata`/the ICRC-3 surface throughout.
+5. Accepts a controller `set_paused(false)` (the SNS proposal-#3 simulator),
+   after which a normal `icrc1_transfer` succeeds.
+6. Serves all custom queries (`get_total_tx`, `min_burn_amount`,
+   `get_archive_stored_txs`, `get_archive`, `get_transaction(i)`) with live
+   values.
 
 The vendored wasm in this repo is restored to the official one afterward; this
 patch + the validation above is the artifact for the team's CI to build the

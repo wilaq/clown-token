@@ -2,7 +2,8 @@
         migration-deps migration-fetch migration-verify-hash \
         migration-deploy migration-generate migration-snapshot \
         migration-migrate migration-verify \
-        migration-build-orchestrator migration-deploy-orchestrator \
+        migration-build-orchestrator migration-build-patched-ledger \
+        migration-deploy-orchestrator \
         migration-execute \
         migration-test migration-test-drift migration-test-scale \
         migration-test-realistic migration-test-orchestrated \
@@ -87,6 +88,13 @@ migration-test-realistic: migration-deps migration-fetch
 migration-build-orchestrator:
 	bash scripts/00b_build_orchestrator.sh
 
+# Build the CLOWN-patched rust icrc-ledger from clown_custom_queries.patch.
+# Shallow-clones dfinity/ic @ the pinned release the first time; reuses the
+# clone on subsequent runs. Output: vendor/icrc1-ledger-clown.wasm.gz, which
+# scripts/02b prefers over the stock dfinity wasm if present.
+migration-build-patched-ledger:
+	bash scripts/00c_build_patched_rust_ledger.sh
+
 migration-deploy-orchestrator:
 	node scripts/02b_deploy_orchestrator.mjs
 
@@ -109,7 +117,7 @@ migration-test-orchestrated: migration-deps migration-fetch migration-build-orch
 # classic->classic upgrade to the migration-endpoints build (HARD GATE) ->
 # orchestrated migration to the rust ICRC-3 ledger -> full verify. ~6-8 min
 # (faster on re-runs; the moc 0.10 wasms are cached). See MIGRATION_RUNBOOK.md.
-migration-rehearse: migration-deps migration-fetch migration-build-orchestrator
+migration-rehearse: migration-deps migration-fetch migration-build-orchestrator migration-build-patched-ledger
 	bash scripts/rehearsal_e2e.sh
 
 # Custom-query parity demo: deploys the modernized CLOWN Motoko ledger (which

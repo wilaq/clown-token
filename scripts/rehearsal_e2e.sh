@@ -42,6 +42,15 @@ if ! node scripts/10b_verify_upgrade.mjs; then
 fi
 echo "[rehearsal] upgrade gate PASSED — state preserved across classic->classic"
 
+echo "============= STEP C2: independent audit exports (cross-check) ======="
+# Two audit identities (set as exporters by 10c) each pull a paginated balance
+# export and write out/audit_export_<id>.json; 13b confirms they agree (same
+# rows, sum, sha256). Mirrors the mainnet runbook step 3: independent parties
+# verify the export mechanism BEFORE the DAO hands control to the orchestrator.
+AUDIT_IDENTITY=alice node scripts/13a_export_balances.mjs
+AUDIT_IDENTITY=bob   node scripts/13a_export_balances.mjs
+node scripts/13b_cross_check_exports.mjs
+
 echo "==================== STEP D: orchestrated migration to rust ========="
 ORCH_ID=$(dfx canister id migration_orchestrator)
 # Add the orchestrator as a controller of the (now-upgraded) source ledger.

@@ -16,7 +16,9 @@
 // still pass valid values. migration_controller is the one field that matters:
 // it initializes the new top-level `_migration_controller` stable var.
 //
-// Env: ORCH_ID (required — migration controller principal), FEE, MAX_SUPPLY, MIN_BURN.
+// Env: ORCH_ID (required — migration controller principal), FEE, MAX_SUPPLY,
+//      MIN_BURN, MIGRATION_EXPORTERS (optional comma-sep list of audit
+//      principals authorized to call list_balances / count_balances).
 
 import { IDL } from "@dfinity/candid";
 import { Principal } from "@dfinity/principal";
@@ -27,8 +29,13 @@ if (!ORCH) { console.error("ORCH_ID required"); process.exit(1); }
 const FEE = BigInt(process.env.FEE || "50000");
 const MAX_SUPPLY = BigInt(process.env.MAX_SUPPLY || "1000000000000000000");
 const MIN_BURN = BigInt(process.env.MIN_BURN || "10000");
+const EXPORTERS_RAW = (process.env.MIGRATION_EXPORTERS || "").trim();
+const EXPORTERS = EXPORTERS_RAW
+  ? EXPORTERS_RAW.split(",").map((s) => s.trim()).filter(Boolean).map((p) => Principal.fromText(p))
+  : [];
 
-// NEW (migration-test-suite) TokenInitArgs: original shape + migration_controller.
+// NEW (migration-test-suite) TokenInitArgs: original shape + migration_controller
+// + migration_exporters (added in the multi-exporter + smarter-list_balances refactor).
 const NewTokenInitArgs = ({ IDL }) => {
   const Subaccount = IDL.Vec(IDL.Nat8);
   const Account = IDL.Record({ owner: IDL.Principal, subaccount: IDL.Opt(Subaccount) });
@@ -49,6 +56,7 @@ const NewTokenInitArgs = ({ IDL }) => {
     minting_account: IDL.Opt(Account),
     advanced_settings: IDL.Opt(AdvancedSettings),
     migration_controller: IDL.Opt(IDL.Principal),
+    migration_exporters: IDL.Opt(IDL.Vec(IDL.Principal)),
   });
 };
 
@@ -64,9 +72,17 @@ const record = {
   minting_account: [], // ignored on upgrade
   advanced_settings: [],
   migration_controller: [Principal.fromText(ORCH)],
+  // opt vec principal: empty list ⇒ pass [[]]] (Some(empty vec)); want to leave
+  // existing exporters untouched on upgrade ⇒ [] (None). For first install of
+  // the migration-endpoints build (proposal #1) you typically pass Some(list).
+  migration_exporters: EXPORTERS.length > 0 ? [EXPORTERS] : [],
 };
 
 const type = NewTokenInitArgs({ IDL });
 const encoded = IDL.encode([type], [record]);
 writeFileSync("out/upgrade_args.hex", Buffer.from(encoded).toString("hex"));
-console.error(`-> out/upgrade_args.hex (${encoded.byteLength} bytes; migration_controller=${ORCH})`);
+console.error(
+  `-> out/upgrade_args.hex (${encoded.byteLength} bytes; migration_controller=${ORCH}` +
+  (EXPORTERS.length ? `; migration_exporters=${EXPORTERS.length}` : "; migration_exporters=unchanged") +
+  `)`
+);

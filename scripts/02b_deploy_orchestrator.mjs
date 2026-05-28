@@ -53,11 +53,20 @@ const PAGE_SIZE = parseInt(process.env.PAGE_SIZE || "5000", 10);
 const WITH_CYCLES = process.env.WITH_CYCLES || "10000000000000"; // 10 T
 
 async function main() {
-  const wasmPath = "vendor/icrc1-ledger-official.wasm.gz";
+  // Prefer the CLOWN-patched ledger (adds pause + chunked import_balances +
+  // finalize_migration + custom queries — required by the new flow). Fall
+  // back to the stock dfinity wasm only for legacy-baseline runs where none
+  // of the patched-only flow is exercised. Build the patched one with
+  // scripts/00c_build_patched_rust_ledger.sh; the stock one is fetched by
+  // scripts/00_fetch_rust_ledger.sh.
+  const wasmPath = existsSync("vendor/icrc1-ledger-clown.wasm.gz")
+    ? "vendor/icrc1-ledger-clown.wasm.gz"
+    : "vendor/icrc1-ledger-official.wasm.gz";
   if (!existsSync(wasmPath)) {
-    log(`ERROR: ${wasmPath} missing — run scripts/00_fetch_rust_ledger.sh first`);
+    log(`ERROR: ${wasmPath} missing — run scripts/00c_build_patched_rust_ledger.sh or scripts/00_fetch_rust_ledger.sh`);
     process.exit(1);
   }
+  log(`target ledger wasm: ${wasmPath}`);
 
   const minter = loadDfxIdentity("minter");
   const sourceCanisterId = dfxCanisterId("icrc1", "local");

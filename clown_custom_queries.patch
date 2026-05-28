@@ -1,8 +1,33 @@
 diff --git a/rs/ledger_suite/icrc1/ledger/ledger.did b/rs/ledger_suite/icrc1/ledger/ledger.did
-index 7cb5f71..483cb61 100644
+index 7cb5f71..5960d3e 100644
 --- a/rs/ledger_suite/icrc1/ledger/ledger.did
 +++ b/rs/ledger_suite/icrc1/ledger/ledger.did
-@@ -229,6 +229,17 @@ type Transaction = record {
+@@ -117,8 +117,22 @@ type InitArgs = record {
+     controller_id : principal;
+     more_controller_ids : opt vec principal
+   };
+-  index_principal : opt principal
+-};
++  index_principal : opt principal;
++  // ---------- CLOWN migration fields (clown_custom_queries.patch) ----------
++  // None ⇒ stock behaviour; orchestrator passes Some true so transfers are
++  // refused from boot until SNS proposal #3 calls set_paused(false).
++  paused : opt bool;
++  // The orchestrator's principal. The ONLY caller import_balances /
++  // finalize_migration will accept. None ⇒ ledger boots in Locked phase.
++  migration_loader : opt principal;
++  // Declared snapshot sum; finalize_migration hard-fails if Some(n) and
++  // imported_so_far != n. None ⇒ skip the equality check.
++  expected_total_supply : opt nat;
++};
++
++// Loading ↔ Locked is one-way: no API in this canister flips Locked back to
++// Loading. import_balances traps in Locked.
++type MigrationPhase = variant { Loading; Locked };
+ 
+ type ChangeFeeCollector = variant {
+   Unset;
+@@ -229,6 +243,17 @@ type Transaction = record {
    transfer : opt Transfer
  };
  
@@ -20,7 +45,7 @@ index 7cb5f71..483cb61 100644
  type FeeCollector = record {
    caller : opt principal;
    fee_collector : opt Account;
-@@ -550,6 +561,12 @@ type GetIndexPrincipalError = variant {
+@@ -550,6 +575,21 @@ type GetIndexPrincipalError = variant {
  
  service : (ledger_arg : LedgerArg) -> {
    archives : () -> (vec ArchiveInfo) query;
@@ -30,13 +55,141 @@ index 7cb5f71..483cb61 100644
 +  get_archive : () -> (opt principal) query;
 +  min_burn_amount : () -> (nat) query;
 +  get_transaction : (nat) -> (opt ClownTransaction) query;
++  // CLOWN migration endpoints. Chunked load + one-way Loading→Locked phase +
++  // controller-gated transfer pause. See the patch's docstrings for the gate
++  // semantics; import_balances + finalize_migration are one-shot setup —
++  // after finalize, no API in this canister flips phase back to Loading.
++  import_balances : (vec record { Account; nat }) -> (variant { Ok; Err : text });
++  finalize_migration : () -> (variant { Ok; Err : text });
++  set_paused : (bool) -> (variant { Ok; Err : text });
++  is_paused : () -> (bool) query;
++  migration_phase : () -> (MigrationPhase) query;
    get_transactions : (GetTransactionsRequest) -> (GetTransactionsResponse) query;
    get_blocks : (GetBlocksArgs) -> (GetBlocksResponse) query;
    get_data_certificate : () -> (DataCertificate) query;
+diff --git a/rs/ledger_suite/icrc1/ledger/src/lib.rs b/rs/ledger_suite/icrc1/ledger/src/lib.rs
+index 5d6cb33..791493c 100644
+--- a/rs/ledger_suite/icrc1/ledger/src/lib.rs
++++ b/rs/ledger_suite/icrc1/ledger/src/lib.rs
+@@ -185,6 +185,9 @@ impl InitArgsBuilder {
+             max_memo_length: None,
+             feature_flags: None,
+             index_principal: None,
++            paused: None,
++            migration_loader: None,
++            expected_total_supply: None,
+         })
+     }
+ 
+@@ -275,6 +278,45 @@ pub struct InitArgs {
+     pub max_memo_length: Option<u16>,
+     pub feature_flags: Option<FeatureFlags>,
+     pub index_principal: Option<Principal>,
++
++    // ---------- CLOWN migration fields (clown_custom_queries.patch) ----------
++    /// Start the ledger with transfers refused. The orchestrator passes
++    /// `Some(true)` during migration so no transfer can land before balances
++    /// are imported and verified. None ⇒ false (stock behaviour). Toggle
++    /// later via `set_paused` (controller-only).
++    #[serde(default)]
++    pub paused: Option<bool>,
++    /// The orchestrator's principal during migration. The ONLY principal
++    /// allowed to call `import_balances` / `finalize_migration`. None ⇒ ledger
++    /// boots with migration_phase already Locked (no chunked import will be
++    /// accepted) — this is what stock deploys want.
++    #[serde(default)]
++    pub migration_loader: Option<Principal>,
++    /// The declared snapshot sum the orchestrator will import. None ⇒ skip
++    /// the `imported_so_far == expected` check at `finalize_migration`.
++    /// Some(n) ⇒ finalize hard-fails on mismatch (defence in depth against
++    /// partial loads).
++    #[serde(default)]
++    pub expected_total_supply: Option<Nat>,
++}
++
++#[derive(Clone, Eq, PartialEq, Debug, CandidType, Deserialize, Serialize, Default)]
++pub enum MigrationPhase {
++    Loading,
++    /// One-way terminal phase: no API in this canister flips it back to
++    /// Loading. `import_balances` traps in this state. `Locked` is the safe
++    /// default for stock deploys (i.e. ledgers that don't supply
++    /// `migration_loader` in InitArgs).
++    #[default]
++    Locked,
++}
++
++#[derive(Clone, Eq, PartialEq, Debug, Deserialize, Serialize, Default)]
++pub struct MigrationSetup {
++    pub phase: MigrationPhase,
++    pub loader: Option<Principal>,
++    pub expected_total_supply: Option<Nat>,
++    pub imported_so_far: Nat,
+ }
+ 
+ #[derive(Clone, Eq, PartialEq, Debug, CandidType, Deserialize)]
+@@ -590,6 +632,18 @@ pub struct Ledger {
+ 
+     #[serde(default = "wasm_token_type")]
+     pub token_type: String,
++
++    // ---------- CLOWN migration fields (clown_custom_queries.patch) ----------
++    /// Per-phase migration setup. Default = `Locked` (stock behaviour);
++    /// migration deploys seed this with `Loading` + the orchestrator's
++    /// principal + the snapshot sum in `from_init_args`.
++    #[serde(default)]
++    pub migration_setup: MigrationSetup,
++    /// When true, all transfer-class entrypoints (`icrc1_transfer`,
++    /// `icrc2_transfer_from`, `icrc2_approve`) reject. Toggled via
++    /// `set_paused` (controller-only) and seeded by `init_args.paused`.
++    #[serde(default)]
++    pub paused: bool,
+ }
+ 
+ #[derive(Clone, Eq, PartialEq, Debug, CandidType, Deserialize, Serialize)]
+@@ -683,6 +737,9 @@ impl Ledger {
+             max_memo_length,
+             feature_flags,
+             index_principal,
++            paused,
++            migration_loader,
++            expected_total_supply,
+         }: InitArgs,
+         now: TimeStamp,
+     ) -> Self {
+@@ -716,6 +773,20 @@ impl Ledger {
+             ledger_version: LEDGER_VERSION,
+             index_principal,
+             token_type: wasm_token_type(),
++            // CLOWN migration: if migration_loader is Some, boot in Loading
++            // phase so import_balances will be accepted from that principal;
++            // otherwise lock immediately (stock behaviour).
++            migration_setup: MigrationSetup {
++                phase: if migration_loader.is_some() {
++                    MigrationPhase::Loading
++                } else {
++                    MigrationPhase::Locked
++                },
++                loader: migration_loader,
++                expected_total_supply,
++                imported_so_far: Nat::from(0u64),
++            },
++            paused: paused.unwrap_or(false),
+         };
+ 
+         if ledger.fee_collector.as_ref().map(|fc| fc.fee_collector) == Some(ledger.minting_account)
 diff --git a/rs/ledger_suite/icrc1/ledger/src/main.rs b/rs/ledger_suite/icrc1/ledger/src/main.rs
-index e166531..74a38a3 100644
+index e166531..30a19d4 100644
 --- a/rs/ledger_suite/icrc1/ledger/src/main.rs
 +++ b/rs/ledger_suite/icrc1/ledger/src/main.rs
+@@ -16,7 +16,7 @@ use ic_icrc1::{
+     endpoints::{StandardRecord, convert_transfer_error},
+ };
+ use ic_icrc1_ledger::{
+-    InitArgs, LEDGER_VERSION, Ledger, LedgerArgument, UPGRADES_MEMORY, balances_len,
++    InitArgs, LEDGER_VERSION, Ledger, LedgerArgument, MigrationPhase, UPGRADES_MEMORY, balances_len,
+     get_allowances, read_first_balance, wasm_token_type,
+ };
+ use ic_ledger_canister_core::ledger::{
 @@ -48,7 +48,7 @@ use icrc_ledger_types::{
      icrc3::{
          archive::ArchiveInfo,
@@ -46,7 +199,7 @@ index e166531..74a38a3 100644
      },
  };
  use icrc_ledger_types::{
-@@ -537,6 +537,83 @@ fn icrc1_total_supply() -> Nat {
+@@ -537,6 +537,207 @@ fn icrc1_total_supply() -> Nat {
      Access::with_ledger(|ledger| ledger.balances().total_supply().into())
  }
  
@@ -127,6 +280,160 @@ index e166531..74a38a3 100644
 +    })
 +}
 +
++// ---------------------------------------------------------------------------
++// CLOWN migration endpoints (chunked import + pause). Together with the patch
++// above, these let a migration orchestrator install the ledger empty + paused,
++// stream the holder snapshot in via `import_balances` (one mint block per
++// entry — preserves the ICRC-3 invariant that sum-of-blocks == total_supply),
++// and `finalize_migration` to seal the ledger before `set_paused(false)`
++// flips it live. `import_balances` is a one-shot setup endpoint: gated on
++// BOTH caller (= stored migration_loader) and migration_phase (= Loading),
++// and there is no API in this canister that flips phase back to Loading.
++// ---------------------------------------------------------------------------
++
++/// Defence-in-depth cap on a single import batch — mirrors the motoko
++/// list_balances clamp. The orchestrator sends well under this; bigger
++/// callers see a clean Err rather than a mid-loop trap.
++const MAX_IMPORT_BATCH: usize = 5_000;
++
++/// Chunked balance import. Reuses the existing initial_balances code path
++/// (Transaction::mint + apply_transaction) so each entry emits a real mint
++/// block; total_supply == sum-of-mint-blocks by construction, and ICRC-3
++/// clients walking the chain see one Mint per holder, not a void state.
++#[update]
++fn import_balances(entries: Vec<(Account, Nat)>) -> Result<(), String> {
++    if entries.len() > MAX_IMPORT_BATCH {
++        return Err(format!(
++            "batch too large: {} > MAX_IMPORT_BATCH ({})",
++            entries.len(),
++            MAX_IMPORT_BATCH
++        ));
++    }
++    let caller = ic_cdk::api::caller();
++    let (phase, loader) = Access::with_ledger(|l| {
++        (l.migration_setup.phase.clone(), l.migration_setup.loader)
++    });
++    if !matches!(phase, MigrationPhase::Loading) {
++        return Err("import_balances: ledger is not in Loading phase".to_string());
++    }
++    if loader != Some(caller) {
++        return Err("import_balances: caller is not the migration_loader".to_string());
++    }
++
++    let now = TimeStamp::from_nanos_since_unix_epoch(ic_cdk::api::time());
++    Access::with_ledger_mut(|ledger| -> Result<(), String> {
++        for (account, balance) in entries.into_iter() {
++            let amount = Tokens::try_from(balance.clone())
++                .map_err(|e| format!("import_balances: balance {balance} → tokens: {e}"))?;
++            let mint = Transaction::mint(account, amount, Some(now), None);
++            apply_transaction(ledger, mint, now, Tokens::ZERO)
++                .map_err(|e| format!("import_balances: apply_transaction failed: {e:?}"))?;
++            ledger.migration_setup.imported_so_far += balance;
++        }
++        Ok(())
++    })
++}
++
++/// One-way transition Loading → Locked. Asserts `imported_so_far == expected`
++/// if the orchestrator declared an expected supply at install time. After
++/// this returns Ok, every subsequent `import_balances` traps — there is no
++/// method in this canister that flips the phase back.
++#[update]
++fn finalize_migration() -> Result<(), String> {
++    let caller = ic_cdk::api::caller();
++    let (phase, loader, expected, imported) = Access::with_ledger(|l| {
++        (
++            l.migration_setup.phase.clone(),
++            l.migration_setup.loader,
++            l.migration_setup.expected_total_supply.clone(),
++            l.migration_setup.imported_so_far.clone(),
++        )
++    });
++    if !matches!(phase, MigrationPhase::Loading) {
++        return Err("finalize_migration: ledger is not in Loading phase".to_string());
++    }
++    if loader != Some(caller) {
++        return Err("finalize_migration: caller is not the migration_loader".to_string());
++    }
++    if let Some(exp) = expected {
++        if imported != exp {
++            return Err(format!(
++                "finalize_migration: imported_so_far ({imported}) != expected_total_supply ({exp})"
++            ));
++        }
++    }
++    Access::with_ledger_mut(|l| l.migration_setup.phase = MigrationPhase::Locked);
++    Ok(())
++}
++
++/// Toggle the transfer-class pause. Controller-only (assert via the same
++/// dynamic canister_status check used elsewhere). The SNS unpauses post-
++/// migration via proposal #3.
++#[update]
++async fn set_paused(value: bool) -> Result<(), String> {
++    assert_caller_is_controller_or_trap().await;
++    Access::with_ledger_mut(|l| l.paused = value);
++    Ok(())
++}
++
++/// True iff icrc1_transfer / icrc2_transfer_from / icrc2_approve are rejecting.
++#[query]
++fn is_paused() -> bool {
++    Access::with_ledger(|l| l.paused)
++}
++
++/// `Loading` while `import_balances` is still accepted; `Locked` once
++/// `finalize_migration` has run (one-way; never flips back).
++#[query]
++fn migration_phase() -> MigrationPhase {
++    Access::with_ledger(|l| l.migration_setup.phase.clone())
++}
++
++/// Controller assertion via dynamic canister_status — same pattern the
++/// orchestrator uses. Cheap, no hardcoded principals.
++async fn assert_caller_is_controller_or_trap() {
++    use ic_cdk::api::management_canister::main::{CanisterIdRecord, canister_status};
++    let caller = ic_cdk::api::caller();
++    let self_id = ic_cdk::id();
++    let status = canister_status(CanisterIdRecord { canister_id: self_id })
++        .await
++        .unwrap_or_else(|e| ic_cdk::trap(&format!("canister_status failed: {e:?}")))
++        .0;
++    if !status.settings.controllers.iter().any(|c| *c == caller) {
++        ic_cdk::trap("caller is not a controller of this canister");
++    }
++}
++
  async fn execute_transfer(
      from_account: Account,
      to: Account,
+@@ -671,6 +872,9 @@ fn execute_transfer_not_async(
+ 
+ #[update]
+ async fn icrc1_transfer(arg: TransferArg) -> Result<Nat, TransferError> {
++    if Access::with_ledger(|l| l.paused) {
++        return Err(TransferError::TemporarilyUnavailable);
++    }
+     let from_account = Account {
+         owner: ic_cdk::api::caller(),
+         subaccount: arg.from_subaccount,
+@@ -697,6 +901,9 @@ async fn icrc1_transfer(arg: TransferArg) -> Result<Nat, TransferError> {
+ 
+ #[update]
+ async fn icrc2_transfer_from(arg: TransferFromArgs) -> Result<Nat, TransferFromError> {
++    if Access::with_ledger(|l| l.paused) {
++        return Err(TransferFromError::TemporarilyUnavailable);
++    }
+     let spender_account = Account {
+         owner: ic_cdk::api::caller(),
+         subaccount: arg.spender_subaccount,
+@@ -883,6 +1090,9 @@ fn icrc2_approve_not_async(caller: Principal, arg: ApproveArgs) -> Result<u64, A
+ 
+ #[update]
+ async fn icrc2_approve(arg: ApproveArgs) -> Result<Nat, ApproveError> {
++    if Access::with_ledger(|l| l.paused) {
++        return Err(ApproveError::TemporarilyUnavailable);
++    }
+     let block_idx = icrc2_approve_not_async(ic_cdk::api::caller(), arg)?;
+ 
+     // NB. we need to set the certified data before the first async call to make sure that the

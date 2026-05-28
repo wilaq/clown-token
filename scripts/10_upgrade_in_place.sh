@@ -52,8 +52,17 @@ echo "[10] upgrade target: $UPGRADE_WASM ($(du -h "$UPGRADE_WASM" | cut -f1))"
 # --argument-type raw. Passing candid TEXT via --argument-file makes dfx encode
 # the integer literals as `int`, which the wasm's `nat` fields reject
 # ("unexpected IDL type when parsing Nat") — see scripts/10c_encode_upgrade_args.mjs.
-echo "[10] encoding upgrade args (binary, migration_controller=$ORCH_ID)"
+# Audit exporters: two principals authorized to call list_balances /
+# count_balances on the upgraded ledger so they can cross-check before the
+# DAO hands control to the orchestrator. Defaults to alice + bob (existing
+# rehearsal identities); override with MIGRATION_EXPORTERS=p1,p2,... .
+AUDIT_A=$(dfx --identity alice identity get-principal)
+AUDIT_B=$(dfx --identity bob identity get-principal)
+MIGRATION_EXPORTERS="${MIGRATION_EXPORTERS:-$AUDIT_A,$AUDIT_B}"
+
+echo "[10] encoding upgrade args (binary, migration_controller=$ORCH_ID, exporters=2)"
 ORCH_ID="$ORCH_ID" FEE="$FEE" MAX_SUPPLY="$MAX_SUPPLY" MIN_BURN="$MIN_BURN" \
+  MIGRATION_EXPORTERS="$MIGRATION_EXPORTERS" \
   node scripts/10c_encode_upgrade_args.mjs
 
 # Upgrade via the management canister's install_code (scripts/10d), NOT

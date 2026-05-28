@@ -46,11 +46,20 @@ type InitArgs = record {
 };
 type MetadataValue = variant { Int : int; Nat : nat; Blob : blob; Text : text };
 type Phase = variant {
+  // Chunked balance load: orchestrator pages the snapshot to the (now-
+  // installed, paused, empty) rust ledger's `import_balances`. Resumable
+  // — re-entered repeatedly by `execute_all`'s polling loop with the
+  // persisted `batch_offset` until exhausted, then transitions to
+  // Finalizing.
+  Importing : record { imported_so_far : nat; batch_offset : nat64 };
   Failed : record { error : text; stage : text };
   Done : record { snapshot_supply : nat; new_supply : nat; holders : nat64 };
   Idle;
   SettingReadonly;
   Installing;
+  // Single call to the new ledger's `finalize_migration` to lock the
+  // import phase (one-way Loading → Locked). Transitions to Verifying.
+  Finalizing;
   Snapshotting : record { rows_so_far : nat64; offset : nat64 };
   Verifying : record { sampled : nat64; mismatches : nat64 };
 };

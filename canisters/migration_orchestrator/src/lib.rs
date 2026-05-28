@@ -40,6 +40,27 @@ enum MotokoResult {
     Err(String),
 }
 
+/// shim type for calls into the patched rust ledger (clown_custom_queries.patch).
+/// The rust ledger returns std `Result<(), String>` which candid encodes as
+/// `variant { Ok; Err : text }` (uppercase) — same shape, different tag case
+/// than the motoko one, so a distinct serde-rename is needed.
+#[derive(CandidType, Deserialize, Debug)]
+enum RustResult {
+    Ok,
+    Err(String),
+}
+
+/// Mirror of the migration-endpoints motoko ledger's `ListBalancesPage`. The
+/// motoko side server-clamps the page (MAX_PAGE_ROWS = 5000) and returns
+/// `next_offset = None` once exhausted, so the orchestrator drives pagination
+/// off the explicit signal instead of inferring "more?" from `entries.len()`.
+#[derive(CandidType, Deserialize, Debug)]
+struct ListBalancesPage {
+    entries: Vec<(Account, Nat)>,
+    total: Nat,
+    next_offset: Option<Nat>,
+}
+
 #[derive(CandidType, Deserialize, Serialize, Clone, Debug)]
 pub struct InitArgs {
     /// The motoko CLOWN ledger we're migrating from.
@@ -118,7 +139,11 @@ pub struct ArchiveOptions {
     pub more_controller_ids: Option<Vec<Principal>>,
 }
 
-/// The full Init record passed to the rust icrc-ledger.
+/// The full Init record passed to the rust icrc-ledger. For the migration
+/// path, `initial_balances` is always `vec![]` (balances flow through
+/// `import_balances` instead), and the three migration fields are set:
+/// `paused: Some(true)`, `migration_loader: Some(self_id)`,
+/// `expected_total_supply: Some(snapshot_sum)`. See install_phase.
 #[derive(CandidType, Serialize, Clone, Debug)]
 struct TargetInitArgs {
     minting_account: Account,
@@ -133,6 +158,9 @@ struct TargetInitArgs {
     feature_flags: Option<FeatureFlags>,
     archive_options: ArchiveOptions,
     index_principal: Option<Principal>,
+    paused: Option<bool>,
+    migration_loader: Option<Principal>,
+    expected_total_supply: Option<Nat>,
 }
 
 #[derive(CandidType, Serialize, Clone, Debug)]
@@ -154,6 +182,18 @@ pub enum Phase {
         rows_so_far: u64,
     },
     Installing,
+    /// Chunked balance load: orchestrator pages the snapshot to the (now-
+    /// installed, paused, empty) rust ledger's `import_balances`. Resumable
+    /// — re-entered repeatedly by `execute_all`'s polling loop with the
+    /// persisted `batch_offset` until exhausted, then transitions to
+    /// Finalizing.
+    Importing {
+        batch_offset: u64,
+        imported_so_far: Nat,
+    },
+    /// Single call to the new ledger's `finalize_migration` to lock the
+    /// import phase (one-way Loading → Locked). Transitions to Verifying.
+    Finalizing,
     Verifying {
         sampled: u64,
         mismatches: u64,
@@ -369,6 +409,8 @@ async fn advance_one() -> Result<Phase, String> {
         Phase::SettingReadonly => set_readonly_phase().await,
         Phase::Snapshotting { .. } => snapshot_phase().await,
         Phase::Installing => install_phase().await,
+        Phase::Importing { .. } => import_phase().await,
+        Phase::Finalizing => finalize_phase().await,
         Phase::Verifying { .. } => verify_phase().await,
         Phase::Done { .. } => Ok(current),
         Phase::Failed { stage, error } => Err(format!("in Failed({stage}): {error}")),
@@ -414,7 +456,14 @@ async fn abort_and_restore_source() -> Result<(), String> {
     let _guard = busy_lock()?;
 
     let phase = with_state(|s| s.phase.clone());
-    if matches!(phase, Phase::Installing | Phase::Verifying { .. } | Phase::Done { .. }) {
+    if matches!(
+        phase,
+        Phase::Installing
+            | Phase::Importing { .. }
+            | Phase::Finalizing
+            | Phase::Verifying { .. }
+            | Phase::Done { .. }
+    ) {
         return Err(format!("Cannot abort from phase {phase:?}"));
     }
     let source = with_state(|s| s.init.source_canister_id);
@@ -511,13 +560,14 @@ async fn snapshot_phase() -> Result<Phase, String> {
         if pages >= PAGES_PER_CALL {
             break; // bounded; stay in Snapshotting, resume next call
         }
-        let (page,): (Vec<(Account, Nat)>,) =
+        let (page,): (ListBalancesPage,) =
             ic_cdk::call(source, "list_balances", (Nat::from(offset), Nat::from(page_size)))
                 .await
                 .map_err(|(c, m)| format!("list_balances call failed: {c:?} {m}"))?;
-        let received = page.len() as u64;
+        let received = page.entries.len() as u64;
+        let exhausted = page.next_offset.is_none();
         with_state_mut(|s| {
-            s.snapshot.extend(page);
+            s.snapshot.extend(page.entries);
             s.phase = Phase::Snapshotting {
                 offset: offset + received,
                 rows_so_far: s.snapshot.len() as u64,
@@ -525,7 +575,7 @@ async fn snapshot_phase() -> Result<Phase, String> {
         });
         offset += received;
         pages += 1;
-        if received < page_size {
+        if exhausted {
             complete = true;
             break;
         }
@@ -588,6 +638,19 @@ async fn install_phase() -> Result<Phase, String> {
     });
 
     let holders = snapshot.len() as u64;
+    // Compute the declared snapshot supply — the rust ledger's
+    // finalize_migration hard-fails if imported_so_far != expected. This is
+    // the orchestrator's pre-commit + the ledger's post-commit check forming
+    // a sandwich around the chunked import (the two independent supply gates).
+    let expected_supply: Nat = snapshot
+        .iter()
+        .map(|(_, amount)| amount.clone())
+        .fold(Nat::from(0u64), |acc, n| acc + n);
+
+    // Migration target: install EMPTY + PAUSED + loader = self, expected = sum.
+    // Balances flow exclusively through `import_balances` afterwards. This
+    // sidesteps the single-shot ~2 MB ceiling we used to hit at high holder
+    // counts (the old hard-stop guidance is now historical).
     let init_args = TargetInitArgs {
         minting_account: template.minting_account,
         fee_collector_account: template.fee_collector_account,
@@ -597,32 +660,28 @@ async fn install_phase() -> Result<Phase, String> {
         token_symbol: template.token_symbol,
         token_name: template.token_name,
         metadata: template.metadata,
-        initial_balances: snapshot,
+        initial_balances: vec![],
         feature_flags: template.feature_flags,
         archive_options: template.archive_options,
         index_principal: template.index_principal,
+        paused: Some(true),
+        migration_loader: Some(ic_cdk::id()),
+        expected_total_supply: Some(expected_supply.clone()),
     };
     let ledger_arg = TargetLedgerArg::Init(init_args);
     let encoded = candid::encode_one(&ledger_arg)
         .map_err(|e| format!("candid encode failed: {e}"))?;
 
-    // C1 size guard. Single-shot install ships wasm + all balances in one
-    // message. install_code's `minting_account` is NOT changeable on upgrade
-    // (rust UpgradeArgs has no such field), so the post-init-mint workaround is
-    // a dead end — single-shot is the only clean atomic load. If the assembled
-    // arg would exceed the message ceiling, hard-fail with guidance rather than
-    // silently over-stuffing it. For oversize holder sets the real fix is a
-    // forked rust ledger with a chunked balance-import endpoint.
+    // Defence-in-depth size guard (now only wasm + ~1 KB of config; should
+    // always fit, but keep the check so a misconfigured ceiling fails loud).
     let ceiling = with_state(|s| s.init.max_install_arg_bytes.unwrap_or(1_800_000));
     let total = wasm.len() as u64 + encoded.len() as u64;
     if total > ceiling {
         return fail(
             "Installing",
             format!(
-                "single-shot install too large: wasm {} B + init {} B = {} B > ceiling {} B \
-                 ({} holders). minting_account is not upgrade-changeable so post-init-mint is \
-                 not viable; a forked rust ledger with a chunked balance-import endpoint is \
-                 required for this holder count.",
+                "install too large: wasm {} B + init {} B = {} B > ceiling {} B \
+                 ({} holders to be imported via import_balances after install).",
                 wasm.len(),
                 encoded.len(),
                 total,
@@ -632,8 +691,8 @@ async fn install_phase() -> Result<Phase, String> {
         );
     }
     log(format!(
-        "install_phase: single-shot ok ({} holders, wasm {} B + init {} B = {} B <= {} B)",
-        holders, wasm.len(), encoded.len(), total, ceiling
+        "install_phase: empty + paused install ({} holders pending import, expected_supply {expected_supply}, wasm {} B + init {} B = {} B)",
+        holders, wasm.len(), encoded.len(), total
     ));
 
     let install_args = InstallCodeArgument {
@@ -645,14 +704,136 @@ async fn install_phase() -> Result<Phase, String> {
 
     match ic_cdk::api::management_canister::main::install_code(install_args).await {
         Ok(()) => {
-            log("install_phase: install_code succeeded");
+            log("install_phase: install_code succeeded; transitioning to Importing");
+            with_state_mut(|s| s.phase = Phase::Importing {
+                batch_offset: 0,
+                imported_so_far: Nat::from(0u64),
+            });
+            Ok(with_state(|s| s.phase.clone()))
+        }
+        Err((code, msg)) => fail("Installing", format!("install_code failed: {code:?} {msg}")),
+    }
+}
+
+// ===========================================================================
+// Chunked import + finalize (post-install; the new ledger is already running
+// the rust wasm by the time we get here).
+// ===========================================================================
+
+/// How many balance entries per `import_balances` call. Stays well under
+/// MAX_IMPORT_BATCH = 5_000 on the ledger side; ~4_500 × ~70 B candid ≈ 315 KB
+/// per message, comfortably under the 2 MB reply ceiling.
+const IMPORT_BATCH_SIZE: usize = 4_500;
+/// How many batches per `execute_phase` round, mirroring snapshot_phase's
+/// PAGES_PER_CALL pattern: the harness loops execute_phase, so each round is a
+/// fresh message with a full instruction budget. 4 × 4_500 = 18_000 mints
+/// per round — within the per-message instruction budget even at the rust
+/// ledger's mint cost.
+const IMPORT_BATCHES_PER_CALL: u64 = 4;
+
+async fn import_phase() -> Result<Phase, String> {
+    let (source, snapshot, mut batch_offset, mut imported_so_far) = with_state(|s| {
+        let (off, imp) = match &s.phase {
+            Phase::Importing {
+                batch_offset,
+                imported_so_far,
+            } => (*batch_offset, imported_so_far.clone()),
+            _ => (0, Nat::from(0u64)),
+        };
+        (
+            s.init.source_canister_id,
+            s.snapshot.clone(),
+            off,
+            imp,
+        )
+    });
+
+    let total_rows = snapshot.len() as u64;
+    if batch_offset >= total_rows {
+        log("import_phase: all batches already imported; transitioning to Finalizing");
+        with_state_mut(|s| s.phase = Phase::Finalizing);
+        return Ok(with_state(|s| s.phase.clone()));
+    }
+
+    let mut batches_done_this_round: u64 = 0;
+    while batches_done_this_round < IMPORT_BATCHES_PER_CALL && batch_offset < total_rows {
+        let end = std::cmp::min(batch_offset as usize + IMPORT_BATCH_SIZE, snapshot.len());
+        let batch: Vec<(Account, Nat)> = snapshot[batch_offset as usize..end].to_vec();
+        let batch_sum: Nat = batch
+            .iter()
+            .map(|(_, n)| n.clone())
+            .fold(Nat::from(0u64), |acc, n| acc + n);
+        let batch_rows = batch.len() as u64;
+
+        // Use the candid-result shape on the ledger side: Result<(), String>.
+        let call_result: Result<(RustResult,), _> =
+            ic_cdk::call(source, "import_balances", (batch,)).await;
+        match call_result {
+            Ok((RustResult::Ok,)) => {
+                batch_offset += batch_rows;
+                imported_so_far += batch_sum;
+                batches_done_this_round += 1;
+            }
+            Ok((RustResult::Err(e),)) => {
+                return fail(
+                    "Importing",
+                    format!("ledger.import_balances returned Err: {e}"),
+                );
+            }
+            Err((code, msg)) => {
+                return fail(
+                    "Importing",
+                    format!("import_balances call failed: {code:?} {msg}"),
+                );
+            }
+        }
+    }
+
+    // Persist progress; the harness will loop us back here if more batches remain.
+    let next_phase = if batch_offset >= total_rows {
+        log(format!(
+            "import_phase: all {} rows imported (sum {}); transitioning to Finalizing",
+            total_rows, imported_so_far
+        ));
+        Phase::Finalizing
+    } else {
+        log(format!(
+            "import_phase: progress {}/{} rows ({:.1}%), imported_so_far {}",
+            batch_offset,
+            total_rows,
+            100.0 * batch_offset as f64 / total_rows as f64,
+            imported_so_far
+        ));
+        Phase::Importing {
+            batch_offset,
+            imported_so_far,
+        }
+    };
+    with_state_mut(|s| s.phase = next_phase.clone());
+    Ok(next_phase)
+}
+
+async fn finalize_phase() -> Result<Phase, String> {
+    log("finalize_phase: calling new ledger's finalize_migration");
+    let source = with_state(|s| s.init.source_canister_id);
+    let call_result: Result<(RustResult,), _> =
+        ic_cdk::call(source, "finalize_migration", ()).await;
+    match call_result {
+        Ok((RustResult::Ok,)) => {
+            log("finalize_phase: ledger Locked; transitioning to Verifying");
             with_state_mut(|s| s.phase = Phase::Verifying {
                 sampled: 0,
                 mismatches: 0,
             });
             Ok(with_state(|s| s.phase.clone()))
         }
-        Err((code, msg)) => fail("Installing", format!("install_code failed: {code:?} {msg}")),
+        Ok((RustResult::Err(e),)) => {
+            fail("Finalizing", format!("ledger.finalize_migration returned Err: {e}"))
+        }
+        Err((code, msg)) => fail(
+            "Finalizing",
+            format!("finalize_migration call failed: {code:?} {msg}"),
+        ),
     }
 }
 

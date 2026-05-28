@@ -24,60 +24,98 @@ Mainnet ledger: `iwv6l-6iaaa-aaaal-ajjjq-cai`.
 
 ### 1. SNS proposal #1 — upgrade the ledger to add migration endpoints
 Upgrade the CLOWN ledger to the `migration-endpoints` build. Upgrade args set
-`migration_controller = <orchestrator canister id>`.
+`migration_controller = <orchestrator canister id>` AND
+`migration_exporters = [<audit principal 1>, <audit principal 2>, …]` — a
+small fixed list of principals authorized to export balances for the
+independent cross-check in step 2.
 
-This adds three endpoints and a read-only gate, **preserving all balances and
-the logo** (it's an in-place `--mode upgrade`, not a reinstall):
-- `set_readonly(bool)` — controller-only; freezes `icrc1_transfer` / `burn`.
-- `is_readonly()` / `get_migration_controller()` — public views.
-- `list_balances(start, limit)` — controller-only paginated balance dump,
-  zero-balance entries filtered.
+This adds the migration endpoints + read-only gate, **preserving all balances
+and the logo** (it's an in-place `--mode upgrade`, not a reinstall):
+- `set_readonly(bool)` — **controller-only**; freezes `icrc1_transfer` / `burn`.
+- `is_readonly()` / `get_migration_controller()` / `get_migration_exporters()`
+  — public views.
+- `list_balances(start, limit) -> ListBalancesPage` — **controller-OR-exporter
+  gated**, server-clamped to 5 000 rows / page, returns
+  `{ entries, total, next_offset }` so callers paginate off the explicit signal.
+  Zero-balance entries filtered.
+- `count_balances() -> nat` — controller-or-exporter gated. One-call holder
+  visibility for the DAO + audit principals.
 
 Nothing user-visible changes; CLOWN is still a normal ICRC-1 ledger.
 
-> The read-only flag and controller live as **top-level stable vars**, not
-> inside the token record, so this upgrade is stable-signature-safe. The
-> rehearsal's step C gates exactly this upgrade.
+> The read-only flag, controller, and exporters list live as **top-level
+> stable vars**, not inside the token record, so this upgrade is
+> stable-signature-safe. The rehearsal's step C gates exactly this upgrade.
 
-### 2. SNS proposal #2 — add the orchestrator as a controller of the ledger
-So the orchestrator can call `install_code` on the CLOWN canister in step 4.
+### 2. Independent audit exports (cross-check the export mechanism BEFORE handing control)
+Each audit principal (whose principal is in the proposal-#1 `migration_exporters`
+list) independently calls `list_balances` / `count_balances` and dumps a sorted
+hash + summed balance. The audits compare off-chain — same rows, same sum,
+same sha256 ⇒ the export mechanism is sound. **This is the gate that runs
+BEFORE the DAO hands control to the orchestrator** (`scripts/13a` + `13b`
+mirror this step in the rehearsal).
 
-### 3. Independent pre-snapshot (verification setup)
-One or more independent parties pull their own balance snapshot (via the new
-`list_balances`, or by walking history) and keep it for step 5.
+### 3. SNS proposal #2 — add the orchestrator as a controller of the ledger
+So the orchestrator can call `install_code` on the CLOWN canister in step 5.
 
-### 4. Run the orchestrator (`execute_all`, callable by the DAO)
+### 4. Independent pre-execution snapshot (verification setup)
+One or more audit principals re-export under the soon-to-be-frozen ledger so
+they can compare to the migrated ledger in step 6.
+
+### 5. Run the orchestrator (`execute_all`, callable by the DAO)
 The orchestrator walks a state machine, observable any time via `get_status()`:
 
-1. **SettingReadonly** — `set_readonly(true)` on the source. Transfers/burns now
-   reject with `TemporarilyUnavailable`. icpswap and other pools can no longer
-   move balances, so the snapshot is **atomic**.
-2. **Snapshotting** — paginate `list_balances` (bounded per call, resumable).
-   Hard stop: the summed balances must equal the source's live
-   `icrc1_total_supply`; a mismatch means the export missed holders or the
-   ledger wasn't frozen — migration aborts. An optional operator checkpoint
-   (the supply value the DAO inspected) is a second hard stop.
-3. **Installing** — `install_code(mode = reinstall)` on the **same canister id**
-   with the dfinity rust `ic-icrc1-ledger` wasm and an init that carries: the
-   snapshot as `initial_balances`, the captured `token_name`/`symbol`/`decimals`/
+1. **SettingReadonly** — `set_readonly(true)` on the source. Transfers/burns
+   now reject with `TemporarilyUnavailable`. icpswap and other pools can no
+   longer move balances, so the snapshot is **atomic**.
+2. **Snapshotting** — paginate `list_balances` (bounded per call via
+   PAGES_PER_CALL, resumable via the persisted offset). Hard stop: the summed
+   balances must equal the source's live `icrc1_total_supply`; a mismatch
+   means the export missed holders or the ledger wasn't frozen — migration
+   aborts. An optional operator checkpoint is a second hard stop.
+3. **Installing** — `install_code(mode = reinstall)` on the **same canister
+   id** with the patched dfinity rust `ic-icrc1-ledger` wasm and an init that
+   carries: `initial_balances = []`, captured `token_name`/`symbol`/`decimals`/
    `transfer_fee`, the **logo** (`icrc1:logo` metadata), ICRC-2/3 feature flags,
-   and a **blackhole `minting_account`** (mint neutralized — see below). A size
-   guard refuses to proceed if wasm + balances would exceed the message ceiling.
-4. **Verifying** — total supply matches the snapshot; ICRC-3 surface present; a
-   sample of holder balances round-trips.
-5. **Done**.
+   a **blackhole `minting_account`** (mint neutralized — see below), AND the
+   three migration fields: `paused = Some(true)`, `migration_loader =
+   Some(<orchestrator id>)`, `expected_total_supply = Some(<snapshot sum>)`.
+   Because balances flow through `import_balances` afterwards (not
+   `initial_balances`), the install message is just wasm + ~1 KB of config —
+   the old ~15-20k holder ceiling no longer applies.
+4. **Importing** — the orchestrator pages the snapshot to the new ledger's
+   `import_balances` in batches of ≤ 4 500 entries, ≤ 4 batches per
+   `execute_phase` call. Resumable on the persisted `batch_offset`. Each
+   entry emits a real mint block via the ledger's standard
+   `apply_transaction` path, so `total_supply == sum-of-mint-blocks` is true
+   by construction (the ICRC-3 invariant).
+5. **Finalizing** — single call to the new ledger's `finalize_migration`.
+   Asserts `imported_so_far == expected_total_supply` (the supply-sandwich
+   gate on the rust side), then sets the migration phase to `Locked`.
+   **There is no API in the wasm that flips `Locked` back to `Loading`** —
+   `import_balances` traps for the orchestrator (and for everyone) from
+   this moment on.
+6. **Verifying** — total supply matches the snapshot; ICRC-3 surface
+   present; a sample of holder balances round-trips. (The ledger remains
+   **paused** until proposal #3 unpauses it.)
+7. **Done**.
 
-### 5. Verification window
-Independent parties compare the migrated ledger's balances to the snapshot they
-pulled in step 3. The rehearsal does the exhaustive version of this
-(`11_verify_post_migration.mjs`, every holder).
+### 6. Verification window
+Audit principals compare the migrated ledger's balances to the snapshot they
+pulled in step 4. The rehearsal does the exhaustive version of this
+(`11_verify_post_migration.mjs`, every holder). The new ledger is paused
+during this window — reads work, transfers don't — so the verifiers can
+confirm the migration is correct without risking interim state drift.
 
-### 6. SNS proposal #3 — return control
-Remove the orchestrator from the ledger's controllers; control is fully back
-with Sneed DAO. Same canister id, every balance intact, logo intact, now
-ICRC-1/2/3 compliant.
+### 7. SNS proposal #3 — unpause + return control
+Two effects, ideally in one proposal:
+1. Call `set_paused(false)` on the new rust ledger so `icrc1_transfer` /
+   `icrc2_approve` / `icrc2_transfer_from` accept again.
+2. Remove the orchestrator from the ledger's controllers; control is fully
+   back with Sneed DAO. Same canister id, every balance intact, logo intact,
+   now ICRC-1/2/3 compliant.
 
-If anything in steps 1–4 misbehaved, the step-0 snapshot is the rollback path.
+If anything in steps 1–5 misbehaved, the step-0 snapshot is the rollback path.
 
 ---
 
@@ -158,32 +196,43 @@ with the real mainnet values.
 | Step | Script | What it validates |
 |---|---|---|
 | A | `08_build_original.sh` | builds the genuine `main`-branch wasm (moc 0.10, classic) |
-| A2 | `08_build_original.sh` `BUILD_BRANCH=migration-endpoints` | builds the classic endpoints wasm (moc 0.10) — the proposal-#1 wasm |
+| A2 | `08_build_original.sh` `BUILD_BRANCH=migration-endpoints` | builds the classic endpoints wasm (moc 0.10) — the proposal-#1 wasm; includes multi-exporter + ListBalancesPage + count_balances |
 | B | `09_seed_original.sh` + `09b_distribute.mjs` | deploys the original, loads txs via plain transfers (no mint) |
-| C | `10_upgrade_in_place.sh` (→ `10d` `install_code`) + `10b_verify_upgrade.mjs` | **classic→classic in-place upgrade preserves every balance + supply + logo; new endpoints live** (HARD GATE) |
-| D | `02b` + `07` + `11_verify_post_migration.mjs` | orchestrated reinstall to rust; every holder balance + supply + logo + ICRC-3 surface verified |
+| C | `10_upgrade_in_place.sh` (→ `10d` `install_code`) + `10b_verify_upgrade.mjs` | **classic→classic in-place upgrade preserves every balance + supply + logo; new endpoints + exporter list live** (HARD GATE) |
+| C2 | `13a_export_balances.mjs` × 2 + `13b_cross_check_exports.mjs` | independent audit principals each paginate `list_balances`; byte-identical exports (rows + sum + sha256 + count_balances) ⇒ export mechanism sound |
+| D | `02b` + `07` + `11_verify_post_migration.mjs` | orchestrated install (paused + empty + loader = orch + expected_supply) → chunked `import_balances` → `finalize_migration` (Loading → Locked) → full per-holder verify; then simulate proposal #3 by `set_paused(false)` + verifying a transfer succeeds. Also asserts: post-finalize `import_balances` traps and pre-unpause transfers reject with `TemporarilyUnavailable` |
 
 If the step-C upgrade gate fails, the rehearsal stops there (by design) — see
 `out/upgrade_report.json`.
 
-### Last rehearsal result — ✅ PASS
+### Last rehearsal result — ✅ PASS (multi-exporter + paused + chunked import)
 
 A full clean `make migration-rehearse` (profile: 60 holders seeded from genesis,
 120 transfers) passed every gate on a local dfx 0.30 replica:
 
-- **Step B** — original `main` wasm installed; 60/60 holders funded, transfers
-  applied; 61 non-zero holders; supply `999_999_999_994_050_000` (down from
-  `1e18` by burned fees); logo present.
+- **Step B** — original `main` wasm installed; 60/60 holders funded; 61 non-zero
+  holders; logo present.
 - **Step C (HARD GATE)** — classic→classic `install_code` upgrade to the
-  `migration-endpoints` build. `out/upgrade_report.json`:
-  `state_preserved: true` — supply, all 61 balances, and the logo preserved;
-  `is_readonly == false`; `get_migration_controller == <orchestrator>`;
-  `list_balances` live. Zero mismatches.
-- **Step D** — orchestrated reinstall to the rust ICRC-3 ledger.
-  `[orchestrator] PASS holders=61 snapshot_supply == new_supply`.
-  `out/post_migration_report.json`: `pass: true` — per-holder balances match,
-  supply matches, `icrc1:logo` present, ICRC-3 surface present, symbol correct.
+  `migration-endpoints` build (now with multi-exporter + smarter `list_balances`
+  + `count_balances`). `out/upgrade_report.json`: `state_preserved: true` —
+  supply, all 61 balances, and the logo preserved; new endpoints live;
+  `migration_exporters` list visible to SNS voters. Zero mismatches.
+- **Step C2** — alice and bob (both in the proposal-#1 `migration_exporters`)
+  independently exported via `13a`; `13b` confirmed **byte-identical**
+  snapshots (same rows, sum, sha256, count_balances). Export mechanism sound.
+- **Step D** — orchestrator: install (paused + empty + loader = orch +
+  expected_supply) → chunked `import_balances` → `finalize_migration` (Loading
+  → Locked) → verify. `[orchestrator] PASS holders=61 snapshot_supply ==
+  new_supply`.
+- **Step 11 (post-migration)** — every check green:
+  `balances=true supply=true logo=true icrc3=true paused=true locked=true
+   import_locked=true pause_rejects=true unpause=true xfer_ok=true holders=61
+   mismatches=0`. That covers the negatives too: post-`finalize_migration`
+   `import_balances(...)` traps; pre-unpause `icrc1_transfer` returns
+   `TemporarilyUnavailable`; SNS-proposal-#3-simulated `set_paused(false)`
+   succeeds; a post-unpause transfer succeeds.
 
-The two independent supply stop-gates (snapshot `summed == live supply` before
-install, new-ledger `supply == snapshot` after) both held. Re-run any time with
+The two independent supply stop-gates (snapshot `summed == live supply` on the
+motoko side, `imported_so_far == expected_total_supply` on the rust side at
+`finalize_migration`) both held. Re-run any time with
 `make migration-clean && make migration-rehearse`.
