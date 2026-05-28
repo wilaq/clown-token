@@ -6,7 +6,7 @@
         migration-execute \
         migration-test migration-test-drift migration-test-scale \
         migration-test-realistic migration-test-orchestrated \
-        migration-clean
+        migration-rehearse migration-clean
 
 # ---------- migration test suite ----------
 # Local end-to-end test: snapshot CLOWN balances -> reinstall onto dfinity rust
@@ -105,9 +105,18 @@ migration-execute:
 migration-test-orchestrated: migration-deps migration-fetch migration-build-orchestrator
 	bash scripts/orchestrated_e2e.sh
 
+# Full production rehearsal: original main-branch wasm -> load txs -> in-place
+# classic->classic upgrade to the migration-endpoints build (HARD GATE) ->
+# orchestrated migration to the rust ICRC-3 ledger -> full verify. ~6-8 min
+# (faster on re-runs; the moc 0.10 wasms are cached). See MIGRATION_RUNBOOK.md.
+migration-rehearse: migration-deps migration-fetch migration-build-orchestrator
+	bash scripts/rehearsal_e2e.sh
+
 migration-clean:
-	rm -rf out/* .dfx
-	@echo "out/ and .dfx/ cleared. Token.mo mint-enable patch is NOT reverted; do that manually if you intend to commit."
+	rm -rf out/* .dfx rehearsal/icrc1-original.wasm rehearsal/icrc1-new.wasm
+	@echo "out/ and .dfx/ cleared. The rehearsal/original-src worktree and the"
+	@echo "Token.mo mint-enable patch are NOT touched; clean those manually if needed:"
+	@echo "  git worktree remove rehearsal/original-src ; git checkout src/ICRC1/"
 
 
 

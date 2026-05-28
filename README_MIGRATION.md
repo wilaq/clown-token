@@ -23,8 +23,9 @@ No tx history is preserved — the new ledger starts at block 0 with one synthet
 | **drift** (`make migration-test-drift`) | 800 B | 3000 | 10 | partial | ~5 min | Cycle-starvation flavor of drift (canister runs out, not archive fee) |
 | **scale** (`make migration-test-scale`) | 80 T | 100 000 | 10 010 | no | ~30-60 min | Production-realistic scale, no drift (assumes archive-cycle fix) |
 | **orchestrated** (`make migration-test-orchestrated`) | 50 T src + 10 T orch | 100 | ~56 | no | ~1 min | End-to-end test of the on-chain migration orchestrator (the production deliverable) |
+| **rehearse** (`make migration-rehearse`) | 50 T src + 10 T orch | 120 | 61 | no | ~6-8 min (faster on re-run) | **Full mainnet sequence from the genuine original wasm**: original `main` build → load txs → classic→classic upgrade to `migration-endpoints` (HARD GATE) → orchestrated migration to rust → full verify. See [MIGRATION_RUNBOOK.md](MIGRATION_RUNBOOK.md). |
 
-The first four use the same dfx-driven scripts; only env vars differ. The orchestrated profile additionally deploys a rust canister that *drives the migration entirely from on-chain* — this is the canister that Sneed DAO would pass control to via SNS proposal on mainnet. See "Orchestrated migration" below.
+The first four use the same dfx-driven scripts; only env vars differ. The orchestrated profile additionally deploys a rust canister that *drives the migration entirely from on-chain* — this is the canister that Sneed DAO would pass control to via SNS proposal on mainnet. See "Orchestrated migration" below. The **rehearse** profile is the most faithful: it starts from joeyboeyy's actual deployed `main` code (moc 0.10, classic persistence) and exercises the real upgrade-then-migrate sequence end to end, including the secondary-function parity below.
 
 ### What the realistic profile actually proves
 
@@ -96,6 +97,27 @@ See [canisters/migration_orchestrator/migration_orchestrator.did](canisters/migr
 - `abort_and_restore_source() -> (variant { Ok; Err : text })` — re-enable writes on source if migration is aborted *before* Installing.
 
 The orchestrator caches its state across upgrades (`pre_upgrade` / `post_upgrade` use `ic_cdk::storage::stable_save/restore`), so its own wasm can be upgraded mid-migration without losing the snapshot.
+
+## Secondary functions & logo (motoko → rust parity)
+
+The only *user-visible* data that must survive the migration is the **logo**, and it does: the orchestrator captures `source.icrc1_metadata()` and forwards `icrc1:logo` (plus any non-standard keys) into the rust ledger's init `metadata`. The rehearse profile verifies the logo end to end (`11_verify_post_migration.mjs` asserts `icrc1:logo` is present after migration).
+
+The rust `ic-icrc1-ledger` is a standards **superset** (ICRC-1/2/3/10/21/103/106). Parity for CLOWN's methods:
+
+| Motoko CLOWN method | Rust ICRC-1 ledger | Verdict |
+|---|---|---|
+| `icrc1_metadata` (logo) | `icrc1_metadata` (logo via metadata) | ✅ carries over (handled) |
+| `icrc1_*` (name/symbol/decimals/fee/balance/transfer/supply) | same | ✅ native |
+| `get_transactions` | `get_transactions` | ✅ native |
+| `get_transaction` (single) | `get_blocks` / `icrc3_get_blocks` (len 1) | ✅ equivalent |
+| `get_archive`, `get_archive_stored_txs` | `icrc3_get_archives` | ✅ equivalent (different shape) |
+| `get_total_tx` | `get_blocks → chain_length` / `icrc3_*` | ✅ derivable |
+| `mint` / `burn` | `icrc1_transfer` from/to `minting_account` | ✅ standard mechanism (mint neutralized — see runbook) |
+| `set_name/symbol/logo/fee/decimals/min_burn_amount/minting_account` | — (upgrade args / `change_*`) | ⚠️ no runtime setters — DAO changes these via SNS upgrade |
+| `min_burn_amount` (query) | — | ⚠️ no equivalent (rust has no min-burn concept) |
+| `deposit_cycles` | — (cycles via management canister) | ⚠️ method dropped, function still possible |
+
+Rust **adds** ICRC-2 (allowances), ICRC-3 (blocks/certification), and ICRC-10/21/103/106. The custom admin setters are admin-only and replaced by SNS upgrade args. If a frontend/integration hard-depends on a specific custom *query* (`get_total_tx`, `min_burn_amount`, …), the rust ledger can be forked to re-add it — but the recommendation is to accept the ICRC-3 equivalents unless a concrete consumer is found.
 
 ## Prereqs
 

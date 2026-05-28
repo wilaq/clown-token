@@ -34,3 +34,7 @@ canisters/migration_orchestrator/Cargo.lock
 # Keep these in git for reproducibility:
 #   vendor/migration_orchestrator.wasm.gz
 #   canisters/migration_orchestrator/migration_orchestrator.did
+
+# Phase-3 rehearsal artifacts (built wasms + git worktrees; sources live in scripts/)
+rehearsal/
+rehearsal.log
