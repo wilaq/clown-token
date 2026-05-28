@@ -343,16 +343,12 @@ module {
 
         /// The record that stores the details to the archive canister and number of transactions stored in it
         archive : ArchiveData;
-
-        /// When true, all mutating endpoints (transfer, mint, burn, set_*)
-        /// reject with TemporarilyUnavailable. Toggled by the migration
-        /// controller for atomic balance snapshots prior to ledger reinstall.
-        var _readonly : Bool;
-
-        /// Principal authorized to call set_readonly / list_balances. Stored
-        /// at init from InitArgs.migration_controller and never modified.
-        var _migration_controller : ?Principal;
     };
+    // NOTE: the migration read-only flag and controller principal are NOT stored
+    // here. They live as top-level `stable var`s in Token.mo. Keeping them out of
+    // this stable record means an SNS upgrade that adds them cannot run into the
+    // "new non-optional field in a stable record" incompatibility — top-level
+    // stable vars with initializers are the well-supported upgrade-add path.
 
     // Rosetta API
     /// The type to request a range of transactions from the ledger canister

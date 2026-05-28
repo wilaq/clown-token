@@ -83,7 +83,6 @@ module {
             initial_balances;
             min_burn_amount;
             advanced_settings;
-            migration_controller;
         } = args;
 
         var _burned_tokens = 0;
@@ -149,50 +148,30 @@ module {
                 var canister = actor ("aaaaa-aa");
                 var stored_txs = 0;
             };
-            var _readonly = false;
-            var _migration_controller = migration_controller;
         };
     };
 
-    // ---------- migration endpoints (read-only gate + balance snapshot) ----------
+    // ---------- migration: balance snapshot ----------
 
-    /// True if the ledger is currently rejecting mutating calls.
-    public func is_readonly(token : T.TokenData) : Bool {
-        token._readonly;
-    };
-
-    /// Flip the read-only gate. Authorization is enforced at the canister
-    /// layer (Token.mo); this function trusts its caller.
-    public func set_readonly(token : T.TokenData, value : Bool) {
-        token._readonly := value;
-    };
-
-    /// Returns the principal authorized to drive migration on this ledger.
-    public func migration_controller(token : T.TokenData) : ?Principal {
-        token._migration_controller;
-    };
-
-    /// Update the migration controller. Only called from Token.mo's
-    /// postupgrade hook; not exposed publicly.
-    public func set_migration_controller(token : T.TokenData, value : ?Principal) {
-        token._migration_controller := value;
-    };
-
-    /// Paginated dump of (account, balance) pairs. `start` is the offset into
-    /// the accounts map's iteration order; `limit` is the page size capped at
-    /// 10_000 to keep the response under the 2 MiB query response limit.
-    /// Returns up to `limit` rows; fewer means the caller has reached the end.
+    /// Paginated dump of (account, balance) pairs with a non-zero balance.
+    /// `start` is the offset into the accounts map's iteration order; `limit`
+    /// is the page size capped at 10_000 to keep the response under the 2 MiB
+    /// query-response limit. Returns up to `limit` rows; fewer means the caller
+    /// has reached the end. Zero-balance entries are skipped — the ledger keeps
+    /// keys at balance 0 (Utils.update_balance never deletes), and a fresh
+    /// ICRC-3 ledger should not be seeded with 0-value mints.
     public func list_balances(
         token : T.TokenData,
         start : Nat,
         limit : Nat,
     ) : [(T.Account, T.Balance)] {
         let cap = Nat.min(limit, 10_000);
+        let nonzero = Iter.filter<(T.EncodedAccount, T.Balance)>(
+            StableTrieMap.entries(token.accounts),
+            func((_, balance)) = balance > 0,
+        );
         let raw = Iter.toArray(
-            Itertools.take(
-                Itertools.skip(StableTrieMap.entries(token.accounts), start),
-                cap,
-            )
+            Itertools.take(Itertools.skip(nonzero, start), cap)
         );
         Array.map<(T.EncodedAccount, T.Balance), (T.Account, T.Balance)>(
             raw,
@@ -205,7 +184,7 @@ module {
         );
     };
 
-    // ---------- end migration endpoints ----------
+    // ---------- end migration ----------
 
     /// Retrieve the name of the token
     public func name(token : T.TokenData) : Text {
