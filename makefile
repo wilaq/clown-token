@@ -6,7 +6,7 @@
         migration-execute \
         migration-test migration-test-drift migration-test-scale \
         migration-test-realistic migration-test-orchestrated \
-        migration-rehearse migration-clean
+        migration-rehearse migration-parity-demo migration-clean
 
 # ---------- migration test suite ----------
 # Local end-to-end test: snapshot CLOWN balances -> reinstall onto dfinity rust
@@ -111,6 +111,15 @@ migration-test-orchestrated: migration-deps migration-fetch migration-build-orch
 # (faster on re-runs; the moc 0.10 wasms are cached). See MIGRATION_RUNBOOK.md.
 migration-rehearse: migration-deps migration-fetch migration-build-orchestrator
 	bash scripts/rehearsal_e2e.sh
+
+# Custom-query parity demo: deploys the modernized CLOWN Motoko ledger (which
+# natively serves get_total_tx / min_burn_amount / get_archive / get_transaction
+# + set_* admin + logo) FILLED WITH THE REAL MAINNET DATA, and prints every
+# custom query returning real values. Reuses the current replica + icrc1 canister
+# (run after a rehearsal, or `dfx start` + `dfx canister create icrc1`). The
+# rust-ledger equivalent is the source patch in RUST_CUSTOM_QUERIES_PATCH.md.
+migration-parity-demo:
+	bash scripts/12_motoko_parity_demo.sh
 
 migration-clean:
 	rm -rf out/* .dfx rehearsal/icrc1-original.wasm rehearsal/icrc1-new.wasm

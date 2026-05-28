@@ -117,7 +117,13 @@ The rust `ic-icrc1-ledger` is a standards **superset** (ICRC-1/2/3/10/21/103/106
 | `min_burn_amount` (query) | — | ⚠️ no equivalent (rust has no min-burn concept) |
 | `deposit_cycles` | — (cycles via management canister) | ⚠️ method dropped, function still possible |
 
-Rust **adds** ICRC-2 (allowances), ICRC-3 (blocks/certification), and ICRC-10/21/103/106. The custom admin setters are admin-only and replaced by SNS upgrade args. If a frontend/integration hard-depends on a specific custom *query* (`get_total_tx`, `min_burn_amount`, …), the rust ledger can be forked to re-add it — but the recommendation is to accept the ICRC-3 equivalents unless a concrete consumer is found.
+Rust **adds** ICRC-2 (allowances), ICRC-3 (blocks/certification), and ICRC-10/21/103/106. The custom admin setters are admin-only and replaced by SNS upgrade args.
+
+If a frontend/integration hard-depends on a specific custom *query* (`get_total_tx`, `min_burn_amount`, …), there are two concrete ways to keep them — both built/specified in this repo:
+- **Motoko target (works today):** the modernized CLOWN Motoko ledger serves every custom query natively. `make migration-parity-demo` deploys it filled with the real mainnet config (logo, fee `50_000`, `min_burn_amount` `10_000`, supply `99_934_223_321_996_828`) and prints each query returning real values. Trade-off: Motoko, not dfinity's ICRC-3 ledger.
+- **Rust ledger patch:** [RUST_CUSTOM_QUERIES_PATCH.md](RUST_CUSTOM_QUERIES_PATCH.md) is the exact source patch (real `main.rs` accessors + candid + seed values) to re-add the queries to dfinity's official ledger, applied and built in their monorepo/CI.
+
+Recommendation: accept the ICRC-3 equivalents unless a concrete consumer is found; if one is, pick the rust patch (to stay on dfinity's ledger) or the Motoko target (for full native parity).
 
 ## Prereqs
 

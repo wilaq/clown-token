@@ -106,14 +106,27 @@ the Motoko ledger instead of migrating to rust, that flag is the requirement.
 > wasm being shipped).
 
 ### Minting is neutralized by default
-The motoko CLOWN **hard-disables** minting. The rust ledger does not — its
-`minting_account` can mint, and **`minting_account` is NOT changeable after
-install** (the rust `UpgradeArgs` has no such field). So the orchestrator
-installs the new ledger with `minting_account` = a **blackhole principal**
-(`e3mmv-5qaaa-aaaah-aadma-cai` by default) to keep total supply fixed, matching
-the original behaviour. If the DAO deliberately wants future mint capability,
-set `NEW_MINTING_ACCOUNT` to the intended principal — but understand this grants
-mint power the token never had.
+The motoko CLOWN **hard-disables** minting: the `mint` method unconditionally
+returns `"Unauthorized: Minting is not allowed"` for every caller. Verified
+against mainnet this session — the deployed `minting_account` is
+`t5kgr-44ker-fn3gq-uqqzo-mskle-2oqhl-dmxlo-25p4u-dbxdx-2c332-dae`, but that
+principal is **admin-only** (it gates `set_name`/`set_logo`/`set_fee`/etc.); it
+**cannot mint**, because the code disables minting regardless of caller. Supply
+is fixed and only ever drops (fees are burned).
+
+The rust ledger has no such disable — its `minting_account` can mint, and
+**`minting_account` is NOT changeable after install** (the rust `UpgradeArgs`
+has no such field). So the orchestrator installs the new ledger with
+`minting_account` = a **blackhole principal** (`e3mmv-5qaaa-aaaah-aadma-cai` by
+default) to keep total supply fixed, matching the original behaviour. Wiring the
+mainnet `t5kgr-…` principal as the rust minting account would **grant mint power
+CLOWN never had** — do not. If the DAO deliberately wants future mint capability,
+set `NEW_MINTING_ACCOUNT` to the intended principal with that understood.
+
+(Module-hash check, also this session: the deployed mainnet wasm
+`0xadf0f33d…2322f` is **byte-identical** to our `main` build — confirming the
+ledger runs joeyboeyy's published code and that our rehearsal rebuilds it
+reproducibly.)
 
 ### Holder-count ceiling (the one real scaling limit)
 Single-shot `install_code` ships the wasm + all balances in one ~2 MiB message
@@ -131,8 +144,12 @@ The rust ledger is a standards **superset** (ICRC-1/2/3/10/21/103/106). It keeps
 `icrc1_metadata` (logo), `get_transactions`, and the ICRC-3 block/archive APIs.
 It does **not** keep CLOWN's custom admin setters (`set_name`/`set_fee`/… —
 replaced by SNS upgrade args) or `get_total_tx` / `min_burn_amount` (use the
-ICRC-3 equivalents). If a frontend hard-depends on a specific custom query, the
-rust ledger can be forked to re-add it.
+ICRC-3 equivalents). If a frontend hard-depends on a specific custom query,
+re-add it one of two ways: the **rust ledger patch** in
+[RUST_CUSTOM_QUERIES_PATCH.md](RUST_CUSTOM_QUERIES_PATCH.md) (stay on dfinity's
+ledger; build in their CI), or the **Motoko target** (`make migration-parity-demo`),
+whose modernized CLOWN ledger serves every custom query natively — demoed filled
+with the real mainnet values.
 
 ---
 
