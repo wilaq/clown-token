@@ -29,6 +29,12 @@ shared ({ caller = _owner }) actor class Token(
 
     stable let token = ICRC1.init(icrc1_args);
 
+    // Migration control state — top-level stable vars (NOT inside `token`) so
+    // that an SNS upgrade adding them is upgrade-safe (top-level stable vars
+    // with initializers get their default when a prior version lacked them).
+    stable var _migration_readonly : Bool = false;
+    stable var _migration_controller : ?Principal = init_args.migration_controller;
+
     /// Functions for the ICRC1 token standard
     public shared query func icrc1_name() : async Text {
         ICRC1.name(token);
@@ -67,6 +73,7 @@ shared ({ caller = _owner }) actor class Token(
     };
 
     public shared ({ caller }) func icrc1_transfer(args : ICRC1.TransferArgs) : async ICRC1.TransferResult {
+        if (_migration_readonly) return #Err(#TemporarilyUnavailable);
         await* ICRC1.transfer(token, args, caller);
     };
 
@@ -80,6 +87,7 @@ shared ({ caller = _owner }) actor class Token(
     };
 
     public shared ({ caller }) func burn(args : ICRC1.BurnArgs) : async ICRC1.TransferResult {
+        if (_migration_readonly) return #Err(#TemporarilyUnavailable);
         await* ICRC1.burn(token, args, caller);
     };
 
@@ -150,39 +158,41 @@ shared ({ caller = _owner }) actor class Token(
     // migration endpoints. On first install this hook is a no-op because
     // ICRC1.init already populated `_migration_controller` from init_args.
     system func postupgrade() {
+        // On an SNS-driven upgrade, accept a new migration_controller from the
+        // upgrade args. A null value leaves the existing value unchanged so an
+        // accidental upgrade without args doesn't disable the endpoints. The
+        // read-only flag persists across upgrades untouched.
         switch (init_args.migration_controller) {
-            case (?p) { ICRC1.set_migration_controller(token, ?p) };
+            case (?p) { _migration_controller := ?p };
             case (null) {};
         };
     };
 
     // ---------- migration endpoints ----------
     //
-    // These three endpoints are intended for an SNS-controlled migration
-    // orchestrator canister. They are gated on `migration_controller`
-    // (a principal stored at init time). Without that principal set, the
-    // endpoints are inaccessible.
+    // Gated on the top-level `_migration_controller` principal. With it unset
+    // (null), set_readonly is inaccessible and list_balances returns nothing.
 
     private func is_migration_controller(caller : Principal) : Bool {
-        switch (ICRC1.migration_controller(token)) {
+        switch (_migration_controller) {
             case (?p) Principal.equal(p, caller);
             case (null) false;
         };
     };
 
-    /// Toggle the read-only gate. While read-only, all `icrc1_transfer`,
-    /// `mint`, and `burn` calls reject with `TemporarilyUnavailable`.
+    /// Toggle the read-only gate. While read-only, `icrc1_transfer` and `burn`
+    /// reject with `TemporarilyUnavailable` (mint is already disabled).
     public shared ({ caller }) func set_readonly(value : Bool) : async Result.Result<(), Text> {
         if (not is_migration_controller(caller)) {
             return #err("Unauthorized: only the migration controller may call set_readonly");
         };
-        ICRC1.set_readonly(token, value);
+        _migration_readonly := value;
         #ok();
     };
 
     /// True iff the ledger is rejecting mutating calls.
     public shared query func is_readonly() : async Bool {
-        ICRC1.is_readonly(token);
+        _migration_readonly;
     };
 
     /// Paginated balance dump for migration snapshotting. Caller must match
@@ -202,7 +212,7 @@ shared ({ caller = _owner }) actor class Token(
     /// Public read of the configured migration controller principal so the
     /// SNS / DAO can verify the upgrade-time argument.
     public shared query func get_migration_controller() : async ?Principal {
-        ICRC1.migration_controller(token);
+        _migration_controller;
     };
 
     // ---------- end migration endpoints ----------

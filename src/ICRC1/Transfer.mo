@@ -153,11 +153,9 @@ module {
         tx_req : T.TransactionRequest,
     ) : Result.Result<(), T.TransferError> {
 
-        // Migration read-only gate: reject any mutating call while the
-        // migration controller has frozen the ledger for a balance snapshot.
-        if (token._readonly) {
-            return #err(#TemporarilyUnavailable);
-        };
+        // Migration read-only gate is enforced at the canister boundary
+        // (Token.mo's icrc1_transfer / burn check the top-level _migration_readonly
+        // flag before reaching here), so no check is needed in this module.
 
         if (tx_req.from == tx_req.to) {
             return #err(
