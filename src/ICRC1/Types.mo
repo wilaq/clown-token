@@ -230,6 +230,18 @@ module {
         set_next_archive : shared (ArchiveInterface) -> async Result.Result<(), Text>;
     };
 
+    /// One page of a paginated balance export. `total` is the total count of
+    /// non-zero balances at the moment of the read (so the caller can size +
+    /// progress-report); `next_offset` is `?(start + entries.size())` if more
+    /// pages remain, `null` if the caller has exhausted the set. Lets callers
+    /// drive pagination without inferring "more?" from `entries.size() == limit`
+    /// (which breaks when the server clamps `limit`).
+    public type ListBalancesPage = {
+        entries : [(Account, Balance)];
+        total : Nat;
+        next_offset : ?Nat;
+    };
+
     /// Initial arguments for the setting up the icrc1 token canister
     public type InitArgs = {
         name : Text;
@@ -248,6 +260,12 @@ module {
         /// Principal authorized to call set_readonly / list_balances during
         /// migration. If null, those endpoints are inaccessible.
         migration_controller : ?Principal;
+
+        /// Principals additionally authorized to call list_balances /
+        /// count_balances (audit / cross-check before migration). They CANNOT
+        /// call set_readonly. Empty list = only the migration_controller can
+        /// export.
+        migration_exporters : [Principal];
     };
 
     /// [InitArgs](#type.InitArgs) with optional fields for initializing a token canister
@@ -268,6 +286,9 @@ module {
 
         /// optional; see InitArgs.migration_controller
         migration_controller : ?Principal;
+
+        /// optional; see InitArgs.migration_exporters. `null` ⇒ empty list.
+        migration_exporters : ?[Principal];
     };
 
     /// Additional settings for the [InitArgs](#type.InitArgs) type during initialization of an icrc1 token canister
