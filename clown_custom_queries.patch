@@ -1,0 +1,132 @@
+diff --git a/rs/ledger_suite/icrc1/ledger/ledger.did b/rs/ledger_suite/icrc1/ledger/ledger.did
+index 7cb5f71..483cb61 100644
+--- a/rs/ledger_suite/icrc1/ledger/ledger.did
++++ b/rs/ledger_suite/icrc1/ledger/ledger.did
+@@ -229,6 +229,17 @@ type Transaction = record {
+   transfer : opt Transfer
+ };
+ 
++// Legacy CLOWN transaction shape (kind + index + timestamp + mint/burn/transfer).
++// Returned by `get_transaction`. Reuses the Mint / Burn / Transfer types defined below.
++type ClownTransaction = record {
++  kind : text;
++  index : nat;
++  timestamp : Timestamp;
++  mint : opt Mint;
++  burn : opt Burn;
++  transfer : opt Transfer
++};
++
+ type FeeCollector = record {
+   caller : opt principal;
+   fee_collector : opt Account;
+@@ -550,6 +561,12 @@ type GetIndexPrincipalError = variant {
+ 
+ service : (ledger_arg : LedgerArg) -> {
+   archives : () -> (vec ArchiveInfo) query;
++  // CLOWN custom queries (parity with the legacy motoko ledger).
++  get_total_tx : () -> (nat) query;
++  get_archive_stored_txs : () -> (nat) query;
++  get_archive : () -> (opt principal) query;
++  min_burn_amount : () -> (nat) query;
++  get_transaction : (nat) -> (opt ClownTransaction) query;
+   get_transactions : (GetTransactionsRequest) -> (GetTransactionsResponse) query;
+   get_blocks : (GetBlocksArgs) -> (GetBlocksResponse) query;
+   get_data_certificate : () -> (DataCertificate) query;
+diff --git a/rs/ledger_suite/icrc1/ledger/src/main.rs b/rs/ledger_suite/icrc1/ledger/src/main.rs
+index e166531..74a38a3 100644
+--- a/rs/ledger_suite/icrc1/ledger/src/main.rs
++++ b/rs/ledger_suite/icrc1/ledger/src/main.rs
+@@ -48,7 +48,7 @@ use icrc_ledger_types::{
+     icrc3::{
+         archive::ArchiveInfo,
+         blocks::GetBlocksRequest,
+-        transactions::{GetTransactionsRequest, GetTransactionsResponse},
++        transactions::{Burn, GetTransactionsRequest, GetTransactionsResponse, Mint, Transfer},
+     },
+ };
+ use icrc_ledger_types::{
+@@ -537,6 +537,83 @@ fn icrc1_total_supply() -> Nat {
+     Access::with_ledger(|ledger| ledger.balances().total_supply().into())
+ }
+ 
++// ---------------------------------------------------------------------------
++// CLOWN custom queries (parity with the legacy motoko ledger). These re-add the
++// non-standard methods the motoko CLOWN ledger exposed, so a frontend/integration
++// that depends on them keeps working after the migration to this rust ledger.
++// See RUST_CUSTOM_QUERIES_PATCH.md in the clown-token repo.
++// ---------------------------------------------------------------------------
++
++/// Legacy CLOWN `Transaction` shape: like the ICRC indexer transaction but with
++/// the block `index` (and without `approve`). Built from the ledger's own block log.
++#[derive(candid::CandidType)]
++struct ClownTransaction {
++    kind: String,
++    index: Nat,
++    timestamp: u64,
++    mint: Option<Mint>,
++    burn: Option<Burn>,
++    transfer: Option<Transfer>,
++}
++
++/// CLOWN `get_total_tx` == full chain length (archived + live blocks).
++#[query]
++fn get_total_tx() -> Nat {
++    Access::with_ledger(|ledger| {
++        let b = ledger.blockchain();
++        Nat::from(b.num_archived_blocks.saturating_add(b.num_unarchived_blocks()))
++    })
++}
++
++/// CLOWN `get_archive_stored_txs` == blocks already moved into archive nodes.
++#[query]
++fn get_archive_stored_txs() -> Nat {
++    Access::with_ledger(|ledger| Nat::from(ledger.blockchain().num_archived_blocks))
++}
++
++/// CLOWN `get_archive` == the (first) archive canister id, if one has spawned.
++/// Mirrors the iteration in `archives()` above; returns None before any archive exists.
++#[query]
++fn get_archive() -> Option<Principal> {
++    Access::with_ledger(|ledger| {
++        ledger
++            .blockchain()
++            .archive
++            .read()
++            .unwrap()
++            .as_ref()
++            .and_then(|archive| archive.index().into_iter().next().map(|((_, _), cid)| cid.get().0))
++    })
++}
++
++/// CLOWN `min_burn_amount`. The rust ledger has no min-burn concept; CLOWN's
++/// value is the fixed mainnet figure. (Make this an init/upgrade arg instead if
++/// the DAO needs to change it — mirrors CLOWN's old `set_min_burn_amount`.)
++#[query]
++fn min_burn_amount() -> Nat {
++    Nat::from(10_000u64)
++}
++
++/// CLOWN `get_transaction(i)`. Reuses the ledger's own block reader (the same
++/// path `get_transactions` uses) for the single block at `i`, mapped to the
++/// legacy shape. Returns None for indices that have been archived off-canister
++/// (CLOWN's was an update that followed the archive; this query covers the live
++/// window — use `icrc3_get_blocks` for archived ranges).
++#[query]
++fn get_transaction(index: Nat) -> Option<ClownTransaction> {
++    let req = GetTransactionsRequest { start: index.clone(), length: Nat::from(1u8) };
++    let (start, length) = req.as_start_and_length().ok()?;
++    let resp = Access::with_ledger(|ledger| ledger.get_transactions(start, length as usize));
++    resp.transactions.into_iter().next().map(|t| ClownTransaction {
++        kind: t.kind,
++        index,
++        timestamp: t.timestamp,
++        mint: t.mint,
++        burn: t.burn,
++        transfer: t.transfer,
++    })
++}
++
+ async fn execute_transfer(
+     from_account: Account,
+     to: Account,

@@ -5,6 +5,73 @@ CLOWN motoko ledger's non-standard query methods to dfinity's official
 `ic-icrc1-ledger` so the migrated canister keeps API parity, not just the
 ICRC-1/2/3 surface.
 
+## Apply (the actual patch artifact)
+
+The diff is committed as **[`clown_custom_queries.patch`](clown_custom_queries.patch)**
+in this repo. It modifies two files:
+
+```
+rs/ledger_suite/icrc1/ledger/src/main.rs  (+78 / -1)
+rs/ledger_suite/icrc1/ledger/ledger.did   (+17)
+```
+
+To apply, in a `dfinity/ic` checkout at the pinned release
+(`ledger-suite-icrc-2026-03-09`):
+
+```sh
+git -C /path/to/dfinity-ic checkout ledger-suite-icrc-2026-03-09
+git -C /path/to/dfinity-ic apply /path/to/clown-token/clown_custom_queries.patch
+# build the u64 ledger variant
+bazel build //rs/ledger_suite/icrc1/ledger:ledger_canister
+# the resulting wasm is the new vendor/icrc1-ledger-official.wasm.gz for the
+# migration (scripts/00_fetch_rust_ledger.sh replaced by this build artifact).
+```
+
+The patch was generated against the released sources fetched this session (the
+real `main.rs` accessors — `Access::with_ledger`, `ledger.blockchain()`,
+`get_transactions` — not stand‑in code), passes `git apply --check` cleanly,
+**and compiles**: a `cargo check --target wasm32-unknown-unknown -p
+ic-icrc1-ledger` inside a shallow `dfinity/ic` checkout at this tag finishes in
+~1 min with zero errors and zero warnings on the additions:
+
+```
+Compiling ic-icrc1-ledger v0.9.0 (/tmp/dfinity-ic/rs/ledger_suite/icrc1/ledger)
+…
+Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 02s
+```
+
+`libic_icrc1_ledger-*.rmeta` is produced under `target/wasm32-unknown-unknown/debug/deps/`.
+
+A **release build** (`cargo build --release --target wasm32-unknown-unknown -p
+ic-icrc1-ledger`) likewise succeeds in ~55 s and yields `ic-icrc1-ledger.wasm`,
+which `ic-wasm shrink` + `gzip -9` reduces to **812 KB** (vs the upstream
+release's 668 KB; +22 % for the added queries).
+
+That patched wasm was then **dropped into `vendor/icrc1-ledger-official.wasm.gz`
+and the full `make migration-rehearse` re-run end to end**:
+
+```
+[upgrade] PASS supply=true balances=true logo=true readonly=true controller=true mismatches=0
+[orchestrator] PASS holders=61 snapshot_supply=999999999994300000 new_supply=999999999994300000
+[post-migration] PASS balances=true supply=true logo=true icrc3=true holders=61 mismatches=0
+```
+
+And the migrated canister actually serves the new methods:
+
+| Custom query (on the migrated patched rust ledger, same canister id) | Returns |
+|---|---|
+| `get_total_tx` | `61` (live, one block per migrated holder) |
+| `min_burn_amount` | `10_000` (real mainnet value) |
+| `get_archive_stored_txs` | `0` (fresh — nothing archived yet) |
+| `get_archive` | `null` (no archive spawned yet) |
+| `get_transaction(0)` | `opt record { … }` (first block) |
+| `icrc1_total_supply` | `999_999_999_994_300_000` (matches snapshot) |
+| `icrc1:logo` | present |
+
+The vendored wasm in this repo is restored to the official one afterward; this
+patch + the validation above is the artifact for the team's CI to build the
+production wasm.
+
 ## Why this is a patch, not a prebuilt wasm in this repo
 
 The official ledger is **not buildable in this project's environment.** Its
