@@ -25,6 +25,7 @@ shared ({ caller = _owner }) actor class Token(
                 subaccount = null;
             },
         );
+        migration_exporters = Option.get(init_args.migration_exporters, []);
     };
 
     stable let token = ICRC1.init(icrc1_args);
@@ -34,6 +35,11 @@ shared ({ caller = _owner }) actor class Token(
     // with initializers get their default when a prior version lacked them).
     stable var _migration_readonly : Bool = false;
     stable var _migration_controller : ?Principal = init_args.migration_controller;
+    /// Principals additionally authorized to call list_balances / count_balances
+    /// (audit / cross-check). They CANNOT call set_readonly. Set at install
+    /// time by SNS proposal #1; updated on subsequent upgrades that supply a
+    /// non-null `migration_exporters` field.
+    stable var _migration_exporters : [Principal] = Option.get(init_args.migration_exporters, []);
 
     /// Functions for the ICRC1 token standard
     public shared query func icrc1_name() : async Text {
@@ -158,26 +164,41 @@ shared ({ caller = _owner }) actor class Token(
     // migration endpoints. On first install this hook is a no-op because
     // ICRC1.init already populated `_migration_controller` from init_args.
     system func postupgrade() {
-        // On an SNS-driven upgrade, accept a new migration_controller from the
-        // upgrade args. A null value leaves the existing value unchanged so an
-        // accidental upgrade without args doesn't disable the endpoints. The
-        // read-only flag persists across upgrades untouched.
+        // On an SNS-driven upgrade, accept a new migration_controller / list of
+        // migration_exporters from the upgrade args. A null value for either
+        // leaves the existing value unchanged so an accidental upgrade without
+        // args doesn't disable the endpoints. The read-only flag persists
+        // across upgrades untouched.
         switch (init_args.migration_controller) {
             case (?p) { _migration_controller := ?p };
+            case (null) {};
+        };
+        switch (init_args.migration_exporters) {
+            case (?xs) { _migration_exporters := xs };
             case (null) {};
         };
     };
 
     // ---------- migration endpoints ----------
     //
-    // Gated on the top-level `_migration_controller` principal. With it unset
-    // (null), set_readonly is inaccessible and list_balances returns nothing.
+    // Gated on the top-level `_migration_controller` principal for set_readonly,
+    // and `is_export_authorized` (controller OR any exporter) for list_balances
+    // / count_balances. With everything unset, the endpoints return empty / 0.
 
     private func is_migration_controller(caller : Principal) : Bool {
         switch (_migration_controller) {
             case (?p) Principal.equal(p, caller);
             case (null) false;
         };
+    };
+
+    /// Controller OR any audit exporter. Used to gate read-only export.
+    private func is_export_authorized(caller : Principal) : Bool {
+        if (is_migration_controller(caller)) return true;
+        for (p in _migration_exporters.vals()) {
+            if (Principal.equal(p, caller)) { return true };
+        };
+        false;
     };
 
     /// Toggle the read-only gate. While read-only, `icrc1_transfer` and `burn`
@@ -195,24 +216,40 @@ shared ({ caller = _owner }) actor class Token(
         _migration_readonly;
     };
 
-    /// Paginated balance dump for migration snapshotting. Caller must match
-    /// the configured migration_controller; otherwise an empty page is
-    /// returned (queries cannot trap meaningfully, so this is the cleanest
-    /// way to signal "no access" in candid).
+    /// Paginated balance export for migration snapshotting / audit. Caller must
+    /// be the migration_controller or in migration_exporters; otherwise an
+    /// empty page is returned (queries cannot trap meaningfully). Server
+    /// clamps `limit` to MAX_PAGE_ROWS (5000) regardless of caller value —
+    /// keeps a single page well under the IC reply ceiling. Use `next_offset`
+    /// to drive pagination (None = done); use `total` to size + progress-report.
     public shared query ({ caller }) func list_balances(
         start : Nat,
         limit : Nat,
-    ) : async [(ICRC1.Account, ICRC1.Balance)] {
-        if (not is_migration_controller(caller)) {
-            return [];
+    ) : async ICRC1.ListBalancesPage {
+        if (not is_export_authorized(caller)) {
+            return { entries = []; total = 0; next_offset = null };
         };
         ICRC1.list_balances(token, start, limit);
+    };
+
+    /// O(n) count of accounts with `balance > 0` — what list_balances would
+    /// yield in total. Same export-authorized gate as list_balances. Lets
+    /// SNS voters see "this proposal will export N holders" before voting.
+    public shared query ({ caller }) func count_balances() : async Nat {
+        if (not is_export_authorized(caller)) { return 0 };
+        ICRC1.count_balances(token);
     };
 
     /// Public read of the configured migration controller principal so the
     /// SNS / DAO can verify the upgrade-time argument.
     public shared query func get_migration_controller() : async ?Principal {
         _migration_controller;
+    };
+
+    /// Public read of the configured audit exporters. Lets SNS voters verify
+    /// the upgrade-time argument before approving proposal #1.
+    public shared query func get_migration_exporters() : async [Principal] {
+        _migration_exporters;
     };
 
     // ---------- end migration endpoints ----------
