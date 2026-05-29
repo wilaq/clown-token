@@ -204,10 +204,70 @@ fields. Then:
 2. **Historical blocks `[0, N-1]` also have `phash = null`.** ICRC-3 clients
    walking back from a recent block can hash-verify down to index N; below N
    is unverifiable but at least readable.
-3. **The historical archive `tgok4-…` becomes an immutable read-only dependency
-   of the new ledger.** If it runs out of cycles or is deleted, the bridge's
-   `[0, K-1]` range returns errors. SNS proposal #3 should explicitly retain
-   it as a controlled dependency and ensure cycle top-ups.
+3. **TWO new long-lived dependencies, both cycle-funded by the SNS.**
+   - **The bridge canister** is a NEW canister introduced by this migration.
+     The new rust ledger routes all `[0, N-1]` reads through it via the
+     standard ICRC-3 `archived_blocks` callback. It also holds the SOLE copy
+     of the live-buffer txs `[K, N-1]` (~1 405 mainnet txs that were in the
+     source's in-memory state pre-reinstall — they are NOT in `tgok4-…`). If
+     the bridge runs out of cycles, those ~1 405 txs are unrecoverable, and
+     all `[0, N-1]` reads fail opaquely. 02b allocates 20 T at create-time
+     (`BRIDGE_WITH_CYCLES`); proposal #3 must hand bridge controllership to
+     the SNS so it can top up via `deposit_cycles` going forward. The bridge
+     exposes a `wallet_receive` endpoint for community top-ups.
+   - **The historical motoko archive `tgok4-haaaa-aaaal-ajl2a-cai`** stays
+     alive read-only, serving `[0, K-1]` (~232 286 mainnet txs) to the
+     bridge via composite query. The bridge re-fronts those reads to the
+     new ledger. If `tgok4-…` drains, the bridge's `[0, K-1]` segment fails
+     but the buffer segment `[K, N-1]` still works. SNS proposal #3 must
+     retain `tgok4-…` as a controlled dependency.
+
+### Mandatory init knobs (orchestrator InitArgs / 02b env)
+
+These must be correct BEFORE proposal execution — none can be changed after
+`finalize_migration` locks the ledger.
+
+| knob | min | rationale |
+|---|---|---|
+| `archive_options.cycles_for_archive_creation` | 4.5 T (rust ledger MIN floor) | the orchestrator's `install_phase` preflights this and hard-fails BEFORE the destructive `install_code` if below the floor; 02b's `ARCHIVE_CYCLES` defaults to 5 T to give a small margin |
+| `target_init_template.minting_account` | blackhole (default `e3mmv-5qaaa-aaaah-aadma-cai`) | the rust ledger lets `minting_account` mint; mainnet CLOWN has no mint; minting_account is NOT changeable post-install |
+| `BRIDGE_WITH_CYCLES` (02b env) | ≥ 10 T (default 20 T) | bridge has no income; freezes if drained; 20 T is multi-year supply at composite-query rates |
+| `external_archives` | `[{bridge_id, 0, N-1}]` | spliced automatically by orchestrator when bridge configured; ranges MUST start at 0 + be contiguous |
+
+### Mainnet figures — verify before proposal
+
+Quoted figures in this runbook (`K = 232 286`, `N - K = 1 405`, total
+`N = 233 691`) were measured at a single session in 2026-05; mainnet is
+live, so re-verify minutes before submitting proposal #1:
+
+```sh
+dfx canister --network ic call iwv6l-6iaaa-aaaal-ajjjq-cai get_total_tx
+dfx canister --network ic call iwv6l-6iaaa-aaaal-ajjjq-cai get_archive_stored_txs
+dfx canister --network ic call iwv6l-6iaaa-aaaal-ajjjq-cai get_archive
+```
+
+The orchestrator captures these atomically immediately after
+`set_readonly(true)` succeeds, so the values it bakes into the bridge will
+match whatever the source reports at the freeze moment — but the
+provenance check above lets voters sanity-check the proposal's reasoning
+about the live buffer size.
+
+### Build determinism for SNS-voter reproducibility
+
+The orchestrator wasm + bridge wasm are baked into the SNS proposal #2
+payload. Voters need a deterministic recipe:
+
+- **Rust ledger + orchestrator (cargo)**: `cargo build --release` is
+  byte-deterministic on a pinned toolchain; the patch's `Cargo.lock` is
+  committed. Voters reproducing should match SHA-256 of the gzipped wasm.
+- **Bridge canister (moc 0.16)**: motoko's compiler is **not** fully
+  byte-deterministic across the `mops` cache / random TempFile names.
+  Reproduce by running `bash scripts/15_synthetic_history_rehearsal.sh`
+  STEP 0 inside the **same dfx version** (`0.30.2` pinned), `mops` package
+  set from this branch's `mops.toml`, and comparing the gzipped wasm
+  sha256 to `vendor/clown_archive_bridge.wasm.gz`. Small differences may
+  appear in non-load-bearing sections; voters should diff the `--idl` /
+  candid surface as the authoritative check.
 
 Implementation: the rust ledger gains an `external_archives : opt vec
 ExternalArchiveEntry` init arg ([RUST_CUSTOM_QUERIES_PATCH.md](RUST_CUSTOM_QUERIES_PATCH.md))

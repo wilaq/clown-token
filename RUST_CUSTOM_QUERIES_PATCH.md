@@ -35,11 +35,14 @@ Two slices in the same patch:
 ## Apply (the actual patch artifact)
 
 The diff is committed as **[`clown_custom_queries.patch`](clown_custom_queries.patch)**
-in this repo. It modifies two files:
+in this repo. It modifies four source files + one binary:
 
 ```
-rs/ledger_suite/icrc1/ledger/src/main.rs  (+78 / -1)
-rs/ledger_suite/icrc1/ledger/ledger.did   (+17)
+rs/ledger_suite/icrc1/ledger/src/main.rs               (custom queries, pause, migration setup, set_paused-while-Loading guard, import_balances atomic trap)
+rs/ledger_suite/icrc1/ledger/ledger.did                (candid additions)
+rs/ledger_suite/icrc1/ledger/src/lib.rs                (ExternalArchiveEntry, InitArgs.external_archives, from_init_args pre-seed splice)
+rs/ledger_suite/common/ledger_canister_core/src/archive.rs  (three Archive fields → pub, so the ledger can pre-seed)
+rs/ledger_suite/icrc1/wasm/ic-icrc1-archive.wasm.gz    (BINARY — the embedded archive wasm)
 ```
 
 To apply, in a `dfinity/ic` checkout at the pinned release
@@ -47,12 +50,36 @@ To apply, in a `dfinity/ic` checkout at the pinned release
 
 ```sh
 git -C /path/to/dfinity-ic checkout ledger-suite-icrc-2026-03-09
-git -C /path/to/dfinity-ic apply /path/to/clown-token/clown_custom_queries.patch
-# build the u64 ledger variant
+git -C /path/to/dfinity-ic apply --binary /path/to/clown-token/clown_custom_queries.patch
+
+# CRITICAL — rebuild the archive canister wasm FIRST and re-embed it.
+# The upstream canned archive at the pinned tag does NOT export
+# icrc3_get_blocks. When the rust ledger spawns a fresh archive node
+# post-migration (driven by the bridge's remaining_capacity=0 stub), that
+# node would lack icrc3_get_blocks → the three-tier walk breaks silently
+# for indices [N, N+spawned-1]. The `--binary` flag above replays the
+# committed re-embed, but if you regenerate the binary, run:
+bazel build //rs/ledger_suite/icrc1/archive:archive_canister
+# or equivalently:
+cargo build --release --target wasm32-unknown-unknown -p ic-icrc1-archive
+# then shrink + repack:
+WASM=target/wasm32-unknown-unknown/release/ic-icrc1-archive.wasm
+ic-wasm "$WASM" -o "$WASM.shrink" shrink
+ic-wasm "$WASM.shrink" -o "$WASM.final" metadata candid:service -v public \
+  -f rs/ledger_suite/icrc1/archive/archive.did
+gzip -9c "$WASM.final" > rs/ledger_suite/icrc1/wasm/ic-icrc1-archive.wasm.gz
+
+# Now build the u64 ledger variant. The ledger's build.rs embeds the wasm
+# we just refreshed via include_bytes!.
 bazel build //rs/ledger_suite/icrc1/ledger:ledger_canister
 # the resulting wasm is the new vendor/icrc1-ledger-official.wasm.gz for the
 # migration (scripts/00_fetch_rust_ledger.sh replaced by this build artifact).
 ```
+
+**Important**: `git apply` without `--binary` will silently skip the binary
+diff for the archive wasm. If you see a "Binary files differ" line in the
+patch output but no error, the embedded archive wasm DID NOT get replaced;
+re-run with `--binary` or rebuild the archive wasm as above.
 
 The patch was generated against the released sources fetched this session (the
 real `main.rs` accessors — `Access::with_ledger`, `ledger.blockchain()`,

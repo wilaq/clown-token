@@ -119,7 +119,7 @@ index 7cb5f71..567ec3e 100644
    get_blocks : (GetBlocksArgs) -> (GetBlocksResponse) query;
    get_data_certificate : () -> (DataCertificate) query;
 diff --git a/rs/ledger_suite/icrc1/ledger/src/lib.rs b/rs/ledger_suite/icrc1/ledger/src/lib.rs
-index 5d6cb33..6136f41 100644
+index 5d6cb33..1a25fb3 100644
 --- a/rs/ledger_suite/icrc1/ledger/src/lib.rs
 +++ b/rs/ledger_suite/icrc1/ledger/src/lib.rs
 @@ -5,7 +5,7 @@ use candid::{
@@ -268,7 +268,7 @@ index 5d6cb33..6136f41 100644
          };
  
          if ledger.fee_collector.as_ref().map(|fc| fc.fee_collector) == Some(ledger.minting_account)
-@@ -723,6 +816,78 @@ impl Ledger {
+@@ -723,6 +816,100 @@ impl Ledger {
              ic_cdk::trap("The fee collector account cannot be the same as the minting account");
          }
  
@@ -296,6 +296,8 @@ index 5d6cb33..6136f41 100644
 +                    ic_cdk::trap("external_archives: first entry must start at index 0");
 +                }
 +                let mut prev_end: Option<u64> = None;
++                let mut seen_ids: std::collections::BTreeSet<Principal> =
++                    std::collections::BTreeSet::new();
 +                for e in &externals {
 +                    if e.end < e.start {
 +                        ic_cdk::trap("external_archives: each range must satisfy start <= end");
@@ -307,9 +309,29 @@ index 5d6cb33..6136f41 100644
 +                            );
 +                        }
 +                    }
++                    // Two ranges pointing at the same canister id would have
++                    // ambiguous nodes_block_ranges lookup (only the LAST
++                    // matching range survives via the index() zip). Reject.
++                    if !seen_ids.insert(e.canister_id) {
++                        ic_cdk::trap(
++                            "external_archives: each entry must reference a distinct canister_id",
++                        );
++                    }
 +                    prev_end = Some(e.end);
 +                }
-+                let total: u64 = externals.iter().map(|e| e.end - e.start + 1).sum();
++                // Use checked_add to guard against u64 overflow if a malicious
++                // or buggy caller constructs an enormous total. The realistic
++                // CLOWN cutoff is ~233 k, so this is a safety net, not a hot
++                // path.
++                let total: u64 = externals
++                    .iter()
++                    .try_fold(0u64, |acc, e| {
++                        let len = e.end.checked_sub(e.start).and_then(|d| d.checked_add(1));
++                        len.and_then(|l| acc.checked_add(l))
++                    })
++                    .unwrap_or_else(|| {
++                        ic_cdk::trap("external_archives: total range length overflows u64");
++                    });
 +                let mut archive_lock = ledger
 +                    .blockchain
 +                    .archive
@@ -348,7 +370,7 @@ index 5d6cb33..6136f41 100644
              let amount = Tokens::try_from(balance.clone()).unwrap_or_else(|e| {
                  panic!("failed to convert initial balance {balance} to tokens: {e}")
 diff --git a/rs/ledger_suite/icrc1/ledger/src/main.rs b/rs/ledger_suite/icrc1/ledger/src/main.rs
-index e166531..30a19d4 100644
+index e166531..54e7d56 100644
 --- a/rs/ledger_suite/icrc1/ledger/src/main.rs
 +++ b/rs/ledger_suite/icrc1/ledger/src/main.rs
 @@ -16,7 +16,7 @@ use ic_icrc1::{
@@ -369,7 +391,7 @@ index e166531..30a19d4 100644
      },
  };
  use icrc_ledger_types::{
-@@ -537,6 +537,207 @@ fn icrc1_total_supply() -> Nat {
+@@ -537,6 +537,237 @@ fn icrc1_total_supply() -> Nat {
      Access::with_ledger(|ledger| ledger.balances().total_supply().into())
  }
  
@@ -491,17 +513,30 @@ index e166531..30a19d4 100644
 +    }
 +
 +    let now = TimeStamp::from_nanos_since_unix_epoch(ic_cdk::api::time());
-+    Access::with_ledger_mut(|ledger| -> Result<(), String> {
++    // Mid-batch failures MUST trap, not return Err. Returning Err leaves
++    // already-minted prefix entries committed (Err does NOT roll back state
++    // on the IC) while the orchestrator would retry with a fresh `now`
++    // (captured inside this function above) — producing different tx_hashes,
++    // missing dedup, and DOUBLE-MINTING the prefix on every retry until the
++    // failure clears. Trapping rolls back the whole batch atomically and the
++    // orchestrator can retry safely.
++    Access::with_ledger_mut(|ledger| {
 +        for (account, balance) in entries.into_iter() {
-+            let amount = Tokens::try_from(balance.clone())
-+                .map_err(|e| format!("import_balances: balance {balance} → tokens: {e}"))?;
++            let amount = Tokens::try_from(balance.clone()).unwrap_or_else(|e| {
++                ic_cdk::trap(&format!(
++                    "import_balances: balance {balance} → tokens: {e}"
++                ));
++            });
 +            let mint = Transaction::mint(account, amount, Some(now), None);
-+            apply_transaction(ledger, mint, now, Tokens::ZERO)
-+                .map_err(|e| format!("import_balances: apply_transaction failed: {e:?}"))?;
++            apply_transaction(ledger, mint, now, Tokens::ZERO).unwrap_or_else(|e| {
++                ic_cdk::trap(&format!(
++                    "import_balances: apply_transaction failed: {e:?}"
++                ));
++            });
 +            ledger.migration_setup.imported_so_far += balance;
 +        }
-+        Ok(())
-+    })
++    });
++    Ok(())
 +}
 +
 +/// One-way transition Loading → Locked. Asserts `imported_so_far == expected`
@@ -539,9 +574,26 @@ index e166531..30a19d4 100644
 +/// Toggle the transfer-class pause. Controller-only (assert via the same
 +/// dynamic canister_status check used elsewhere). The SNS unpauses post-
 +/// migration via proposal #3.
++///
++/// HARD GATE: cannot unpause while migration_phase == Loading. Doing so
++/// would open transfers while balances are still being imported by the
++/// orchestrator — the runbook's "no transfer can land before balances are
++/// imported and verified" invariant. The orchestrator runs Loading →
++/// finalize_migration → Locked → unpause as a strict sequence; this check
++/// belt-and-braces enforces it against a controller misclick.
 +#[update]
 +async fn set_paused(value: bool) -> Result<(), String> {
 +    assert_caller_is_controller_or_trap().await;
++    if !value {
++        let phase = Access::with_ledger(|l| l.migration_setup.phase.clone());
++        if matches!(phase, MigrationPhase::Loading) {
++            return Err(
++                "set_paused: cannot unpause while migration_phase == Loading \
++                 (finalize_migration must run first to lock the import)"
++                    .to_string(),
++            );
++        }
++    }
 +    Access::with_ledger_mut(|l| l.paused = value);
 +    Ok(())
 +}
@@ -577,7 +629,7 @@ index e166531..30a19d4 100644
  async fn execute_transfer(
      from_account: Account,
      to: Account,
-@@ -671,6 +872,9 @@ fn execute_transfer_not_async(
+@@ -671,6 +902,9 @@ fn execute_transfer_not_async(
  
  #[update]
  async fn icrc1_transfer(arg: TransferArg) -> Result<Nat, TransferError> {
@@ -587,7 +639,7 @@ index e166531..30a19d4 100644
      let from_account = Account {
          owner: ic_cdk::api::caller(),
          subaccount: arg.from_subaccount,
-@@ -697,6 +901,9 @@ async fn icrc1_transfer(arg: TransferArg) -> Result<Nat, TransferError> {
+@@ -697,6 +931,9 @@ async fn icrc1_transfer(arg: TransferArg) -> Result<Nat, TransferError> {
  
  #[update]
  async fn icrc2_transfer_from(arg: TransferFromArgs) -> Result<Nat, TransferFromError> {
@@ -597,7 +649,7 @@ index e166531..30a19d4 100644
      let spender_account = Account {
          owner: ic_cdk::api::caller(),
          subaccount: arg.spender_subaccount,
-@@ -883,6 +1090,9 @@ fn icrc2_approve_not_async(caller: Principal, arg: ApproveArgs) -> Result<u64, A
+@@ -883,6 +1120,9 @@ fn icrc2_approve_not_async(caller: Principal, arg: ApproveArgs) -> Result<u64, A
  
  #[update]
  async fn icrc2_approve(arg: ApproveArgs) -> Result<Nat, ApproveError> {

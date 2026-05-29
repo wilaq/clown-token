@@ -19,10 +19,8 @@
 import Principal "mo:base/Principal";
 import Nat "mo:base/Nat";
 import Nat64 "mo:base/Nat64";
-import Blob "mo:base/Blob";
-import Array "mo:base/Array";
-import Debug "mo:base/Debug";
-import Text "mo:base/Text";
+import Buffer "mo:base/Buffer";
+import ExperimentalCycles "mo:base/ExperimentalCycles";
 import T "Types";
 
 shared (_install) persistent actor class ClownArchiveBridge(
@@ -68,6 +66,18 @@ shared (_install) persistent actor class ClownArchiveBridge(
 
     // ---------- public surface ----------
 
+    /// Accept cycles from anyone. The bridge serves composite-query traffic
+    /// for the life of the new ledger — once controllership is blackholed or
+    /// handed to the SNS, the only programmatic top-up path is
+    /// `deposit_cycles` from a controller, OR community deposits via this
+    /// endpoint. Single line, zero state change, no auth required —
+    /// classical IC wallet pattern (cycles are a non-spammable resource).
+    public shared func wallet_receive() : async { accepted : Nat64 } {
+        let available = ExperimentalCycles.available();
+        let accepted = ExperimentalCycles.accept<system>(available);
+        { accepted = Nat64.fromNat(accepted) };
+    };
+
     /// Pretend to be a "full" archive node. The rust ledger's `node_and_capacity`
     /// helper (ledger_canister_core/src/archive.rs:524-583) reads
     /// `nodes.last()` and calls `remaining_capacity` on it to decide whether
@@ -107,7 +117,9 @@ shared (_install) persistent actor class ClownArchiveBridge(
     /// ICRC-3 archive callback. Routes per the doc-comment at the top.
     /// Composite query so we can forward to the legacy archive's own query.
     public shared composite query func icrc3_get_blocks(args : [T.GetBlocksArg]) : async T.GetBlocksResult {
-        var collected : [T.BlockWithId] = [];
+        // `Buffer.Buffer` grows amortised O(1) per push; the previous
+        // `Array.append` per block was O(n²) in the response size.
+        let collected = Buffer.Buffer<T.BlockWithId>(MAX_BLOCKS);
         var remaining : Nat = MAX_BLOCKS;
 
         label argLoop for (a in args.vals()) {
@@ -130,10 +142,15 @@ shared (_install) persistent actor class ClownArchiveBridge(
                         start = start;
                         length = take;
                     });
+                    var got : Nat = 0;
                     for (tx in resp.transactions.vals()) {
-                        collected := Array.append(collected, [translate(tx)]);
+                        collected.add(translate(tx));
+                        got += 1;
                     };
-                    if (remaining < take) { remaining := 0 } else { remaining -= take };
+                    // Decrement by ACTUALLY-returned blocks, not requested
+                    // `take` — a short read (legacy under-delivers) shouldn't
+                    // burn the rest of our budget.
+                    if (remaining < got) { remaining := 0 } else { remaining -= got };
                 };
             };
 
@@ -147,7 +164,7 @@ shared (_install) persistent actor class ClownArchiveBridge(
                 var i : Nat = 0;
                 label bufLoop while (i < take) {
                     let tx : T.Transaction = UNARCHIVED[base + i];
-                    collected := Array.append(collected, [translate(tx)]);
+                    collected.add(translate(tx));
                     i += 1;
                 };
                 if (remaining < take) { remaining := 0 } else { remaining -= take };
@@ -156,81 +173,111 @@ shared (_install) persistent actor class ClownArchiveBridge(
 
         {
             log_length = LAST_INDEX + 1;
-            blocks = collected;
+            blocks = Buffer.toArray(collected);
             archived_blocks = []; // we are the terminal hop for these indices
         };
     };
 
     // ---------- translate motoko Transaction → ICRC-3 Block ----------
 
+    /// ICRC-3 canonical Account is an Array of byte blobs: `[owner]` or
+    /// `[owner, subaccount]`. This matches the rust ledger's `CompactAccount =
+    /// #[serde(transparent)] Vec<ByteBuf>` (rs/ledger_suite/icrc1/src/
+    /// compact_account.rs) and the schema validator at
+    /// packages/icrc-ledger-types/src/icrc/generic_value_predicate.rs:is_account,
+    /// which requires `is_array()` and rejects Maps. Every downstream
+    /// indexer / Rosetta gateway / explorer decodes through that predicate,
+    /// so a Map-shaped Account would break decode for every bridged block.
     func accountToValue(a : T.Account) : T.ICRC3Value {
-        let sub : T.ICRC3Value = switch (a.subaccount) {
-            case (?b) { #Blob(b) };
-            case null { #Array([]) }; // ICRC-1 canonical "no subaccount"
+        let owner : T.ICRC3Value = #Blob(Principal.toBlob(a.owner));
+        switch (a.subaccount) {
+            case (?b) { #Array([owner, #Blob(b)]) };
+            case null { #Array([owner]) };  // 1-element array, NOT [owner, []]
         };
-        #Map([("owner", #Blob(Principal.toBlob(a.owner))), ("subaccount", sub)]);
     };
 
-    func optBlob(o : ?Blob) : T.ICRC3Value {
-        switch o { case (?b) { #Blob(b) }; case null { #Map([]) } };
+    /// Build the inner `tx` map for a Mint. Optional fields (memo, ts) are
+    /// OMITTED from the resulting Map when absent — matching the rust
+    /// ledger's `#[serde(skip_serializing_if = "Option::is_none")]` on every
+    /// optional ICRC-3 tx field (lib.rs:67-124). Validators expect either
+    /// the typed value (Blob/Nat) or no key at all; a sentinel `#Map([])`
+    /// would fail `is_blob()` / `is_amount()` predicates.
+    func mintTx(m : T.Mint) : T.ICRC3Value {
+        let buf = Buffer.Buffer<(Text, T.ICRC3Value)>(5);
+        buf.add(("op", #Text("mint")));
+        buf.add(("to", accountToValue(m.to)));
+        buf.add(("amt", #Nat(m.amount)));
+        switch (m.memo) { case (?b) { buf.add(("memo", #Blob(b))) }; case null {} };
+        switch (m.created_at_time) {
+            case (?n) { buf.add(("ts", #Nat(Nat64.toNat(n)))) };
+            case null {};
+        };
+        #Map(Buffer.toArray(buf));
     };
 
-    func optNat(o : ?Nat) : T.ICRC3Value {
-        switch o { case (?n) { #Nat(n) }; case null { #Map([]) } };
+    func burnTx(b : T.Burn) : T.ICRC3Value {
+        let buf = Buffer.Buffer<(Text, T.ICRC3Value)>(5);
+        buf.add(("op", #Text("burn")));
+        buf.add(("from", accountToValue(b.from)));
+        buf.add(("amt", #Nat(b.amount)));
+        switch (b.memo) { case (?bl) { buf.add(("memo", #Blob(bl))) }; case null {} };
+        switch (b.created_at_time) {
+            case (?n) { buf.add(("ts", #Nat(Nat64.toNat(n)))) };
+            case null {};
+        };
+        #Map(Buffer.toArray(buf));
     };
 
-    func optNat64(o : ?Nat64) : T.ICRC3Value {
-        switch o { case (?n) { #Nat(Nat64.toNat(n)) }; case null { #Map([]) } };
+    func transferTx(t : T.Transfer) : T.ICRC3Value {
+        let buf = Buffer.Buffer<(Text, T.ICRC3Value)>(7);
+        buf.add(("op", #Text("xfer")));
+        buf.add(("from", accountToValue(t.from)));
+        buf.add(("to", accountToValue(t.to)));
+        buf.add(("amt", #Nat(t.amount)));
+        switch (t.fee) { case (?n) { buf.add(("fee", #Nat(n))) }; case null {} };
+        switch (t.memo) { case (?bl) { buf.add(("memo", #Blob(bl))) }; case null {} };
+        switch (t.created_at_time) {
+            case (?n) { buf.add(("ts", #Nat(Nat64.toNat(n)))) };
+            case null {};
+        };
+        #Map(Buffer.toArray(buf));
     };
 
+    /// Translate a motoko Transaction to an ICRC-3 BlockWithId. Unknown
+    /// `kind` values (not MINT/BURN/TRANSFER) used to trap and brick every
+    /// walk that touched them — replaced by a graceful "unknown" op block
+    /// that carries the raw kind string for offline debugging, so one
+    /// malformed legacy row can't break the entire bridge.
     func translate(tx : T.Transaction) : T.BlockWithId {
         let btype : Text = if (tx.kind == "MINT") { "1mint" }
                            else if (tx.kind == "BURN") { "1burn" }
                            else if (tx.kind == "TRANSFER") { "1xfer" }
-                           else { Debug.trap("unexpected motoko tx kind: " # tx.kind) };
+                           else { "unknown" };
 
         let inner : T.ICRC3Value = switch (tx.mint, tx.burn, tx.transfer) {
-            case (?m, _, _) {
+            case (?m, _, _) { mintTx(m) };
+            case (_, ?b, _) { burnTx(b) };
+            case (_, _, ?t) { transferTx(t) };
+            case _ {
+                // No payload at all — emit a minimal "unknown" op that
+                // preserves the raw kind text. Doesn't trap; doesn't lose
+                // the index in the chain.
                 #Map([
-                    ("op", #Text("mint")),
-                    ("to", accountToValue(m.to)),
-                    ("amt", #Nat(m.amount)),
-                    ("memo", optBlob(m.memo)),
-                    ("ts", optNat64(m.created_at_time)),
+                    ("op", #Text("unknown")),
+                    ("kind_raw", #Text(tx.kind)),
                 ]);
             };
-            case (_, ?b, _) {
-                #Map([
-                    ("op", #Text("burn")),
-                    ("from", accountToValue(b.from)),
-                    ("amt", #Nat(b.amount)),
-                    ("memo", optBlob(b.memo)),
-                    ("ts", optNat64(b.created_at_time)),
-                ]);
-            };
-            case (_, _, ?t) {
-                #Map([
-                    ("op", #Text("xfer")),
-                    ("from", accountToValue(t.from)),
-                    ("to", accountToValue(t.to)),
-                    ("amt", #Nat(t.amount)),
-                    ("fee", optNat(t.fee)),
-                    ("memo", optBlob(t.memo)),
-                    ("ts", optNat64(t.created_at_time)),
-                ]);
-            };
-            case _ { Debug.trap("transaction has no payload"); };
         };
 
-        let block : T.ICRC3Value = #Map([
-            // phash deliberately omitted — the legacy motoko archive has no
-            // ICRC-3 hash chain to bridge into; the new rust ledger's
-            // hash-chain starts at the first post-migration block. Documented
-            // in the migration runbook. Note ICRC-3 spec: phash MAY be absent.
-            ("btype", #Text(btype)),
-            ("ts", #Nat(Nat64.toNat(tx.timestamp))),
-            ("tx", inner),
-        ]);
-        { id = tx.index; block = block };
+        let blockBuf = Buffer.Buffer<(Text, T.ICRC3Value)>(3);
+        // phash deliberately omitted — the legacy motoko archive has no
+        // ICRC-3 hash chain to bridge into; the new rust ledger's
+        // hash-chain starts at the first post-migration block. Documented
+        // in MIGRATION_RUNBOOK.md "Block-index continuity". ICRC-3 spec
+        // says phash MAY be absent.
+        blockBuf.add(("btype", #Text(btype)));
+        blockBuf.add(("ts", #Nat(Nat64.toNat(tx.timestamp))));
+        blockBuf.add(("tx", inner));
+        { id = tx.index; block = #Map(Buffer.toArray(blockBuf)) };
     };
 };

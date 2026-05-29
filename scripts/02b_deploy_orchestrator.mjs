@@ -48,7 +48,19 @@ const TOKEN_SYMBOL = process.env.TOKEN_SYMBOL || "CLOWN";
 const TOKEN_NAME = process.env.TOKEN_NAME || "Insane Clown Protocol";
 const DECIMALS = parseInt(process.env.DECIMALS || "8", 10);
 const TRIGGER_THRESHOLD = process.env.TRIGGER_THRESHOLD || "2000";
-const ARCHIVE_CYCLES = process.env.ARCHIVE_CYCLES || "1000000000000";
+// Floor matches the rust ledger's MIN_CYCLES_FOR_ARCHIVE_CREATION = 4.5 T
+// (rs/ledger_suite/common/ledger_canister_core/src/archive.rs:349). Anything
+// below traps on the first archive auto-spawn AFTER finalize_migration has
+// locked the ledger — at which point archive_options is immutable and there
+// is no rollback. Setting 5 T here gives a small safety margin.
+const ARCHIVE_CYCLES = process.env.ARCHIVE_CYCLES || "5000000000000";
+// Cycles allocated to the bridge canister at creation time. The bridge serves
+// composite-query traffic for years after migration; once its controllership
+// is blackholed or handed to the SNS, the only top-up path is
+// `deposit_cycles`. 20 T is multi-year supply at any plausible query rate
+// (composite queries ≈ 100 K cycles each; 20 T = 200 million queries). The
+// runbook's proposal #3 should set the SNS as the long-term top-up authority.
+const BRIDGE_WITH_CYCLES = process.env.BRIDGE_WITH_CYCLES || "20000000000000";
 const PAGE_SIZE = parseInt(process.env.PAGE_SIZE || "5000", 10);
 const WITH_CYCLES = process.env.WITH_CYCLES || "10000000000000"; // 10 T
 
@@ -143,11 +155,15 @@ async function main() {
     }
     bridgeWasmBytes = new Uint8Array(readFileSync(BRIDGE_WASM_PATH));
     // Create the bridge canister id up-front so we can pass it into the
-    // orchestrator's init record. Idempotent.
+    // orchestrator's init record. Idempotent. `--with-cycles` is set so the
+    // bridge has runway from the moment it's installed — install_code itself
+    // does not move cycles, and there's no other top-up step in the
+    // migration flow.
     try {
-      execSync(`dfx canister create clown_archive_bridge --no-wallet`, {
-        stdio: "inherit",
-      });
+      execSync(
+        `dfx canister create clown_archive_bridge --no-wallet --with-cycles ${BRIDGE_WITH_CYCLES}`,
+        { stdio: "inherit" },
+      );
     } catch {}
     bridgeCanisterId = dfxCanisterId("clown_archive_bridge", "local");
     log(`bridge canister id: ${bridgeCanisterId.toText()} (wasm ${bridgeWasmBytes.byteLength} B)`);

@@ -827,6 +827,57 @@ async fn bridging_phase() -> Result<Phase, String> {
         }
     };
 
+    // ---- bridge cycle preflight ----
+    //
+    // The bridge will be a permanent composite-query node serving [0, N-1]
+    // for the life of the new ledger. Once we install_code on it, it'll
+    // start burning cycles from its own balance — no income source — and
+    // the only top-up path is `deposit_cycles`. If it freezes, every
+    // ICRC-3 read of [0, N-1] fails opaquely (the rust ledger has no
+    // fallback for archived_blocks callbacks). Hard-fail BEFORE install_code
+    // if the bridge balance is suspiciously low.
+    //
+    // 1 T is a conservative floor — the bridge wasm is ~115 KB gzipped,
+    // baseline idle cost on a 13-node subnet is ~280 K cycles/day, so 1 T
+    // lasts > 9 years even with no query traffic. The runbook's recommended
+    // create-time allocation is 20 T (BRIDGE_WITH_CYCLES in 02b).
+    const BRIDGE_MIN_CYCLES: u128 = 1_000_000_000_000;
+    let only_run_once = with_state(|s| matches!(s.phase, Phase::Bridging { fetched: 0 }));
+    if only_run_once {
+        let (bridge_status,) = ic_cdk::api::management_canister::main::canister_status(
+            ic_cdk::api::management_canister::main::CanisterIdRecord {
+                canister_id: bridge_id,
+            },
+        )
+        .await
+        .map_err(|(code, msg)| {
+            format!("bridge canister_status failed: {code:?} {msg}")
+        })?;
+        // candid::Nat → u128. Avoid `bridge_status.cycles.to_string()` —
+        // that formats with `_` separators (e.g. "19_999_994_510_000") which
+        // `u128::parse` rejects. Use the inner BigUint's unformatted radix
+        // string, which is just digits.
+        let bridge_cycles_str = bridge_status.cycles.0.to_str_radix(10);
+        let bridge_cycles: u128 = bridge_cycles_str.parse().unwrap_or(0);
+        if bridge_cycles < BRIDGE_MIN_CYCLES {
+            return fail(
+                "Bridging",
+                format!(
+                    "bridge canister {} has only {bridge_cycles} cycles, \
+                     below floor {BRIDGE_MIN_CYCLES}. Top up with \
+                     `dfx canister deposit-cycles --network <net> {} {}` \
+                     before retrying.",
+                    bridge_id,
+                    bridge_id,
+                    BRIDGE_MIN_CYCLES,
+                ),
+            );
+        }
+        log(format!(
+            "bridging_phase: bridge cycle preflight OK ({bridge_cycles} cycles, floor {BRIDGE_MIN_CYCLES})"
+        ));
+    }
+
     // first_buffer_index = archived_end + 1 = K
     let first_buffer_index = archived_end.clone() + Nat::from(1u64);
     // buffer_len = N - K   (number of live, unarchived txs at the freeze)
@@ -1101,6 +1152,38 @@ async fn install_phase() -> Result<Phase, String> {
 
     let holders = snapshot.len() as u64;
 
+    // ---- archive cycle preflight ----
+    //
+    // The rust ledger refuses to spawn an archive node if
+    // `archive_options.cycles_for_archive_creation` is below
+    // MIN_CYCLES_FOR_ARCHIVE_CREATION = 4.5 T on application subnets
+    // (rs/ledger_suite/common/ledger_canister_core/src/archive.rs:349). The
+    // failure happens lazily, the first time archive_blocks fires post-
+    // migration — by which point the ledger is already Locked and
+    // archive_options is immutable (no UpgradeArgs field). Fail loudly here,
+    // before the destructive install_code, so the operator can bump
+    // ARCHIVE_CYCLES in their 02b invocation and retry.
+    const MIN_CYCLES_FOR_ARCHIVE_CREATION: u64 = 4_500_000_000_000;
+    if template.archive_options.cycles_for_archive_creation.unwrap_or(0)
+        < MIN_CYCLES_FOR_ARCHIVE_CREATION
+    {
+        return fail(
+            "Installing",
+            format!(
+                "archive_options.cycles_for_archive_creation = {} is below the \
+                 rust ledger's MIN_CYCLES_FOR_ARCHIVE_CREATION ({}). The first \
+                 archive auto-spawn post-migration would trap; archive_options \
+                 is immutable post-finalize so this is unfixable post-install. \
+                 Set ARCHIVE_CYCLES=5000000000000 in 02b and retry.",
+                template
+                    .archive_options
+                    .cycles_for_archive_creation
+                    .unwrap_or(0),
+                MIN_CYCLES_FOR_ARCHIVE_CREATION,
+            ),
+        );
+    }
+
     // ---- block-index-continuity splice ----
     //
     // If the bridge is configured AND populated, hand the rust ledger an
@@ -1340,11 +1423,17 @@ async fn verify_phase() -> Result<Phase, String> {
         );
     }
 
-    // 2) Sample 100 holders (or all if fewer) and verify each balance round-trips.
+    // 2) Sample 100 holders (or all if fewer) and verify each balance round-
+    // trips. Index by `k * len / sample_count` for k in [0, sample_count) —
+    // this spreads samples evenly across the full snapshot regardless of the
+    // ratio. Previous `(0..len).step_by(len/n).take(n)` lost the tail at
+    // non-multiple sizes (e.g. len=150, sample_count=100, step=1 → sampled
+    // [0..100), missing 50 holders at the end).
     let sample_count = std::cmp::min(100, snapshot.len());
-    let step = std::cmp::max(1, snapshot.len() / sample_count.max(1));
     let mut mismatches = 0u64;
-    for i in (0..snapshot.len()).step_by(step).take(sample_count) {
+    let len = snapshot.len();
+    for k in 0..sample_count {
+        let i = k * len / sample_count;
         let (account, expected) = &snapshot[i];
         let (actual,): (Nat,) = ic_cdk::call(source, "icrc1_balance_of", (account.clone(),))
             .await

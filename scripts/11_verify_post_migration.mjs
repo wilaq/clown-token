@@ -306,29 +306,65 @@ async function main() {
         icrc3Report.bridge_end = bridgeInList.end.toString();
       }
 
-      // -------- check C: three-tier walk straddling [N-2, N+5]
-      // pick an 8-block window that spans both pre-N (bridge) and post-N (rust)
+      // Positively assert that the rust ledger spawned its own archive node
+      // before we claim "three tier" success. Without this, a walk that
+      // touches only [pre-N, local] (no auto-spawn happened) would silently
+      // pass the contiguous + straddles checks while only exercising TWO
+      // tiers (bridge + local). The synthetic-history profile sets
+      // trigger_threshold=50 + does a post-unpause transfer to force a
+      // spawn; if that doesn't happen (cycles or trigger config), this
+      // check fails and surfaces the gap.
+      const rustSpawnedArchive = archives.find(
+        (a) => a.canister_id.toText() !== bridgeId && a.start > 0n,
+      );
+      report.checks.icrc3_three_tiers_present = !!rustSpawnedArchive;
+      if (rustSpawnedArchive) {
+        icrc3Report.rust_archive = {
+          canister_id: rustSpawnedArchive.canister_id.toText(),
+          start: rustSpawnedArchive.start.toString(),
+          end: rustSpawnedArchive.end.toString(),
+        };
+      }
+
+      // -------- check C: three-tier walk straddling [N-2, N+...)
+      // pick a window that spans bridge tier (pre-N), rust-spawned archive
+      // tier (just past N), AND local tier (above N + spawned range).
       const NB = N;
       if (NB > 2n) {
         const start = NB - 2n;
-        const args = [{ start, length: 8n }];
+        // If the rust archive spawned, walk across its END so we land in
+        // local for at least one block. Otherwise default to 8 (covers
+        // bridge + local but not three tiers — and check above will catch
+        // the gap).
+        const walkLen = rustSpawnedArchive
+          ? rustSpawnedArchive.end - start + 2n
+          : 8n;
+        const args = [{ start, length: walkLen }];
         const respWalk = await ledger.icrc3_get_blocks(args);
+        icrc3Report.walk_window = { start: start.toString(), length: walkLen.toString() };
         icrc3Report.walk_inline_blocks = respWalk.blocks.length;
         icrc3Report.walk_archived_callbacks = respWalk.archived_blocks.length;
         const walked = await walkAndCollect(IDL, await localAgent(id), args, respWalk);
         icrc3Report.walk_collected = walked.length;
         icrc3Report.walk_ids = walked.map((b) => b.id.toString());
-        // Ids must form the contiguous run [start..start+8).
+        // Ids must form the contiguous run [start..start+walkLen).
         const idsBigInt = walked.map((b) => BigInt(b.id));
         const contiguous = idsBigInt.length > 0 && idsBigInt.every(
           (id, i) => id === start + BigInt(i),
         );
         report.checks.icrc3_three_tier_contiguous = contiguous;
-        // We must have seen at least one historical (pre-N) row and at least
-        // one post-N row in this single walk.
+        // We must have seen at least one historical (pre-N) row AND at
+        // least one post-N row in this single walk. When the rust archive
+        // is present we additionally require the walk to touch the local
+        // tier (an inline block, not via an archived_blocks callback).
         const sawPreN = idsBigInt.some((id) => id < NB);
         const sawPostN = idsBigInt.some((id) => id >= NB);
         report.checks.icrc3_three_tier_straddles = sawPreN && sawPostN;
+        if (rustSpawnedArchive) {
+          const rustEnd = rustSpawnedArchive.end;
+          const sawLocal = idsBigInt.some((id) => id > rustEnd);
+          report.checks.icrc3_walk_touches_local = sawLocal;
+        }
       } else {
         log(`[icrc3] N=${NB} too small for three-tier walk; skipping`);
         report.checks.icrc3_three_tier_contiguous = true;
@@ -344,6 +380,7 @@ async function main() {
         "icrc3_first5_phash_null",
         "icrc3_first5_btypes_valid",
         "icrc3_archives_lists_bridge",
+        "icrc3_three_tiers_present",
         "icrc3_three_tier_contiguous",
         "icrc3_three_tier_straddles",
       ];
@@ -436,42 +473,44 @@ async function walkAndCollect(IDL, agent, origArgs, resp) {
 
 /// Derive N (the bridge chain cutoff) from the bridge's get_layout(). Pulls
 /// the bridge id from out/orchestrator_deploy.json, queries the bridge, and
-/// returns `last_index + 1`. Falls back to the passed log_length on failure
-/// (which is the wrong number — chain_length includes post-N blocks — but
-/// keeps the test running for a useful diagnostic).
-async function readBridgeCutoff(agent, fallbackLogLength) {
-  try {
-    const summaryPath = "out/orchestrator_deploy.json";
-    if (existsSync(summaryPath)) {
-      const summary = JSON.parse(readFileSync(summaryPath, "utf8"));
-      if (summary?.bridge?.bridge_canister_id) {
-        const bridgeIdl = ({ IDL }) =>
-          IDL.Service({
-            get_layout: IDL.Func(
-              [],
-              [
-                IDL.Record({
-                  legacy_archive_id: IDL.Principal,
-                  archived_end: IDL.Nat,
-                  unarchived_count: IDL.Nat,
-                  last_index: IDL.Nat,
-                }),
-              ],
-              ["query"],
-            ),
-          });
-        const bridgeActor = Actor.createActor(bridgeIdl, {
-          agent,
-          canisterId: Principal.fromText(summary.bridge.bridge_canister_id),
-        });
-        const layout = await bridgeActor.get_layout();
-        return BigInt(layout.last_index) + 1n; // N = last_index + 1
-      }
-    }
-  } catch (e) {
-    log(`[icrc3] readBridgeCutoff fell back: ${e?.message || e}`);
+/// returns `last_index + 1`. THROWS on any failure — the caller relies on
+/// N for window centering, and silently substituting `log_length` (which
+/// includes post-N blocks) would mis-target the three-tier walk while
+/// reporting success.
+async function readBridgeCutoff(agent, _fallbackLogLength) {
+  const summaryPath = "out/orchestrator_deploy.json";
+  if (!existsSync(summaryPath)) {
+    throw new Error(
+      `readBridgeCutoff: ${summaryPath} not found — orchestrator was not deployed via 02b in this run`,
+    );
   }
-  return BigInt(fallbackLogLength);
+  const summary = JSON.parse(readFileSync(summaryPath, "utf8"));
+  if (!summary?.bridge?.bridge_canister_id) {
+    throw new Error(
+      `readBridgeCutoff: ${summaryPath} has no bridge.bridge_canister_id — WITH_BRIDGE was not set in 02b`,
+    );
+  }
+  const bridgeIdl = ({ IDL }) =>
+    IDL.Service({
+      get_layout: IDL.Func(
+        [],
+        [
+          IDL.Record({
+            legacy_archive_id: IDL.Principal,
+            archived_end: IDL.Nat,
+            unarchived_count: IDL.Nat,
+            last_index: IDL.Nat,
+          }),
+        ],
+        ["query"],
+      ),
+    });
+  const bridgeActor = Actor.createActor(bridgeIdl, {
+    agent,
+    canisterId: Principal.fromText(summary.bridge.bridge_canister_id),
+  });
+  const layout = await bridgeActor.get_layout();
+  return BigInt(layout.last_index) + 1n; // N = last_index + 1
 }
 
 // Best-effort reverse lookup of a dfx identity for a principal (so we can
