@@ -169,45 +169,6 @@ decide whether to reuse or spawn a fresh archive — returning 0 tells it
 implement `append_blocks` — the rust ledger never tries to write to the
 external archive, only the dynamically-spawned ones.
 
-## ICRC-3 composite-query aggregation
-
-Frank's Discord-30/05-2026 proposal: convert `icrc3_get_blocks` from `query`
-to `composite_query` so the ledger walks `archived_blocks` callbacks itself.
-Clients get a single ingress round trip instead of 1 + N.
-
-Changes (2 line edits + ~70 lines of aggregator):
-
-1. **`rs/ledger_suite/icrc1/ledger/src/main.rs`**: change `#[query]` →
-   `#[query(composite = true)]`, make `async`, replace the body with a
-   hybrid aggregator:
-   - Synchronously compute the local + per-archive split via the existing
-     `Access::with_ledger(|ledger| ledger.icrc3_get_blocks(args))`.
-   - For each `ArchivedBlocks` entry, `ic_cdk::api::call::call(callback.canister_id,
-     &callback.method, (entry.args,))` to inline the result.
-   - Cap total inlined blocks at `MAX_AGGREGATED_BLOCKS = 200` (vs. the
-     existing per-source cap of 100). Over-budget entries stay in
-     `archived_blocks` for client-side walking.
-   - On call error: leave the entry in `archived_blocks`. Don't trap the
-     whole request.
-
-2. **`rs/ledger_suite/icrc1/ledger/ledger.did`**: change the service entry
-   for `icrc3_get_blocks` from `query` to `composite_query`. The
-   `archived_blocks.callback` Func type still references `query` (it points
-   at archives, which remain plain queries — the bridge happens to be
-   composite-query internally but is callable via the query path).
-
-**Strict-spec clients keep working**. The `archived_blocks` field is still
-returned, just empty when everything fit inline. Clients that walk it get
-exactly the spec contract — they just have nothing to walk in the happy
-path.
-
-**Hard constraint**: `composite_query` methods cannot be called from
-inter-canister update calls. Anyone calling the patched ledger from an
-update context (e.g., another canister's `#[update]` handler) must use the
-CLOWN-patched `get_total_tx() -> nat query` instead, or any of the
-standard ICRC-1/2/3 plain-query endpoints. External ingress callers (dfx,
-`@dfinity/agent`, ic-agent, wallets) are unaffected.
-
 ## Why this is a patch, not a prebuilt wasm in this repo
 
 The official ledger is **not buildable in this project's environment.** Its

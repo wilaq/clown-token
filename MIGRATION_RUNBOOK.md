@@ -222,35 +222,6 @@ fields. Then:
      but the buffer segment `[K, N-1]` still works. SNS proposal #3 must
      retain `tgok4-…` as a controlled dependency.
 
-### `icrc3_get_blocks` is a composite query (deliberate spec deviation)
-
-The patched rust ledger declares `icrc3_get_blocks` as `composite_query`
-instead of the strict-spec `query`. This was Frank's Discord-30/05-2026
-proposal — when archives live on the same subnet as the ledger (the normal
-case on the IC), the composite query lets the ledger walk
-`archived_blocks` callbacks internally and return a flat response, so
-clients need 1 ingress round trip instead of 1 + N (where N is the number
-of archives the request straddles).
-
-**Strict-spec clients still work**. The ledger preserves the
-`archived_blocks` fallback for any range it couldn't inline — call
-failures, responses that would push the aggregate over the 200-block cap,
-or future cross-subnet archives where composite results are uncertified
-all degrade to the spec contract. A client that walks `archived_blocks`
-just sees an empty vec when everything was inlined for them; it walks
-nothing and proceeds. A client that walks gets exactly what the spec
-promises when the ledger couldn't inline.
-
-**Hard limits**:
-- `MAX_AGGREGATED_BLOCKS = 200` total inlined blocks per response (vs. the
-  per-source 100 on the local-only path). Sized for the IC's 2 MiB reply
-  ceiling with margin — ICRC-3 blocks are ~250 B each, so 200 × 250 B ≈
-  50 KB. Spillover stays in `archived_blocks`.
-- Composite-query methods **cannot** be called from inter-canister update
-  calls. The orchestrator's `verify_phase` chain-length check uses the
-  CLOWN-patched `get_total_tx() -> nat query` endpoint instead. External
-  ingress callers (dfx, agents, wallets) are unaffected.
-
 ### Mandatory init knobs (orchestrator InitArgs / 02b env)
 
 These must be correct BEFORE proposal execution — none can be changed after
@@ -396,22 +367,21 @@ A `bash scripts/15_synthetic_history_rehearsal.sh` run (profile: 2 500 mock-tgok
   the new node (bridge's `remaining_capacity() = 0` made it
   "full", so the rust ledger created a fresh node for the post-N blocks).
 - **Three-tier walk** — `icrc3_get_blocks([{start=2998, length=53}])` returned
-  53 contiguous block ids `[2998..3050]` in a **single composite-query
-  response** (Frank's proposal): the rust ledger walked the bridge tier
-  `[2998, 2999]` AND the rust-spawned archive tier `[3000, 3049]` internally,
-  inlining all 53 blocks. `walk_archived_callbacks: 0` — the client made zero
-  callback walks. (Pre-composite the same walk took 1 + 2 = 3 ingress
-  round trips; now it's 1.)
+  blocks from all three tiers; the client walked the bridge's
+  `archived_blocks` callback (covering `[2998, 2999]`) and the rust-spawned
+  archive's `archived_blocks` callback (covering `[3000, 3049]`) and merged
+  them with the local inline blocks `[3050]` to assemble 53 contiguous block
+  ids `[2998..3050]`. Standard ICRC-3 spec flow — `icrc3_get_blocks` is a
+  plain `query`, every client interface that already exists is unchanged.
 - **ICRC-2 smoke** — alice `icrc2_approve(default, 5_000)` succeeded; the
   follow-up `icrc2_allowance` read back `5_000` for `(alice, default)`,
   confirming the full ICRC-2 surface works post-migration.
 
-All 23 verifier checks green: `balances supply logo icrc3 paused locked
+All 22 verifier checks green: `balances supply logo icrc3 paused locked
 import_locked pause_rejects unpause xfer_ok icrc2_approve_ok
 icrc2_allowance_matches icrc3_first5_via_bridge icrc3_first5_phash_null
 icrc3_first5_btypes_valid icrc3_archives_lists_bridge icrc3_bridge_starts_at_0
-icrc3_three_tiers_present icrc3_response_fully_inlined
-icrc3_three_tier_contiguous icrc3_three_tier_straddles
+icrc3_three_tiers_present icrc3_three_tier_contiguous icrc3_three_tier_straddles
 icrc3_walk_touches_local`.
 
 Source-of-truth report: `out/post_migration_report.json` (post a `bash scripts/15_synthetic_history_rehearsal.sh` run).

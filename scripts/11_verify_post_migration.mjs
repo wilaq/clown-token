@@ -133,10 +133,10 @@ const rustIdl = ({ IDL }) => {
       [IDL.Record({ allowance: IDL.Nat, expires_at: IDL.Opt(IDL.Nat64) })],
       ["query"],
     ),
-    // ICRC-3 archive surface. CLOWN-patch: icrc3_get_blocks is now
-    // composite_query (the ledger walks archived_blocks callbacks itself
-    // and returns a flat response). icrc3_get_archives stays plain query.
-    icrc3_get_blocks: IDL.Func([IDL.Vec(icrc3.GetBlocksArg)], [icrc3.GetBlocksResult], ["composite_query"]),
+    // ICRC-3 archive surface. Both icrc3_get_blocks and icrc3_get_archives on
+    // the rust ledger are declared as `query` (not composite_query) per
+    // ledger.did, so we annotate likewise to use the regular query ingress.
+    icrc3_get_blocks: IDL.Func([IDL.Vec(icrc3.GetBlocksArg)], [icrc3.GetBlocksResult], ["query"]),
     icrc3_get_archives: IDL.Func([icrc3.GetArchivesArgs], [IDL.Vec(icrc3.ArchiveInfo)], ["query"]),
   });
 };
@@ -370,15 +370,7 @@ async function main() {
         validBtypes.includes(bt),
       );
 
-      // Pre-composite-query, the bridge served these 5 blocks via a single
-      // archived_blocks callback entry (first5_archived_blocks == 1).
-      // Post-composite-query, the rust ledger walks that callback itself and
-      // returns blocks inline (first5_archived_blocks == 0, first5_inline_blocks == 5).
-      // Both routes are valid bridge-served behaviour — the check succeeds
-      // if we got the 5 blocks back, by either path. The phash_null +
-      // btypes_valid checks below independently confirm bridge provenance
-      // (those properties are unique to bridge-translated blocks).
-      report.checks.icrc3_first5_via_bridge = first5.length === 5;
+      report.checks.icrc3_first5_via_bridge = icrc3Report.first5_archived_blocks > 0;
       report.checks.icrc3_first5_phash_null = icrc3Report.first5_phash_null;
       report.checks.icrc3_first5_btypes_valid = icrc3Report.first5_btypes_valid;
 
@@ -437,20 +429,6 @@ async function main() {
         icrc3Report.walk_window = { start: start.toString(), length: walkLen.toString() };
         icrc3Report.walk_inline_blocks = respWalk.blocks.length;
         icrc3Report.walk_archived_callbacks = respWalk.archived_blocks.length;
-
-        // CLOWN-patch: icrc3_get_blocks is composite_query and walks archives
-        // itself, so a single response should contain ALL blocks for the
-        // window (archived_blocks empty, blocks complete). Assert the flat-
-        // response shape — this is the visible benefit of the
-        // composite-query change.
-        report.checks.icrc3_response_fully_inlined =
-          respWalk.archived_blocks.length === 0 &&
-          BigInt(respWalk.blocks.length) === walkLen;
-
-        // Keep walkAndCollect as the slow-path fallback so the test also
-        // covers spec-strict clients (any client that walks
-        // `archived_blocks` should still work — when it's empty, they
-        // observe everything is already inline).
         const walked = await walkAndCollect(IDL, await localAgent(id), args, respWalk);
         icrc3Report.walk_collected = walked.length;
         icrc3Report.walk_ids = walked.map((b) => b.id.toString());
@@ -476,7 +454,6 @@ async function main() {
         log(`[icrc3] N=${NB} too small for three-tier walk; skipping`);
         report.checks.icrc3_three_tier_contiguous = true;
         report.checks.icrc3_three_tier_straddles = true;
-        report.checks.icrc3_response_fully_inlined = true;
       }
     } catch (e) {
       log(`[icrc3] walk threw partway through: ${e?.stack || e}`);
@@ -491,7 +468,6 @@ async function main() {
         "icrc3_three_tiers_present",
         "icrc3_three_tier_contiguous",
         "icrc3_three_tier_straddles",
-        "icrc3_response_fully_inlined",
       ];
       for (const k of keys) {
         if (typeof report.checks[k] === "undefined") report.checks[k] = false;
