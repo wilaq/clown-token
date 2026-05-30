@@ -1456,48 +1456,39 @@ async fn verify_phase() -> Result<Phase, String> {
     }
 
     // 3) If the bridge was used, verify the rust ledger's local chain starts
-    //    at N. icrc3_get_blocks([{start=0, length=1}]) on the new ledger
-    //    should return `log_length = N + holders` and one BlockWithId whose
-    //    `id = 0` arrives via the bridge's `archived_blocks` callback. We
-    //    check the cheap log_length part here (single query, no walk); the
-    //    full three-tier walk lives in scripts/11_verify_post_migration.mjs
-    //    where we can iterate cleanly off-canister.
+    //    at N. We use the CLOWN-patched `get_total_tx()` plain-query endpoint
+    //    instead of `icrc3_get_blocks(0, 0)` — the latter is now a
+    //    composite_query (Frank's proposal: ledger walks archive callbacks
+    //    itself, returning 1 round trip instead of 1+N), and composite_query
+    //    methods cannot be called from inter-canister update calls like this
+    //    one. `get_total_tx` returns the same chain_length value via plain
+    //    query, reachable from any caller.
     let bridge_cutoff = with_state(|s| s.bridge_chain_cutoff.clone());
     if let Some(cutoff) = bridge_cutoff {
-        let req = vec![LegacyGetTransactionsRequest {
-            start: Nat::from(0u64),
-            length: Nat::from(0u64),
-        }];
-        // The rust ledger's icrc3_get_blocks accepts vec<GetBlocksArg> with
-        // the same {start; length} shape as motoko's GetTransactionsRequest,
-        // so we can reuse the type for the wire call.
-        let result: Result<(Icrc3GetBlocksReply,), _> =
-            ic_cdk::call(source, "icrc3_get_blocks", (req,)).await;
+        let result: Result<(Nat,), _> = ic_cdk::call(source, "get_total_tx", ()).await;
         match result {
-            Ok((reply,)) => {
+            Ok((chain_length,)) => {
                 let expected_chain_length =
                     cutoff.clone() + Nat::from(snapshot.len() as u64);
-                if reply.log_length != expected_chain_length {
+                if chain_length != expected_chain_length {
                     return fail(
                         "Verifying",
                         format!(
-                            "icrc3_get_blocks log_length={} but expected \
+                            "get_total_tx={chain_length} but expected \
                              N+holders={expected_chain_length} \
                              (cutoff_N={cutoff}, holders={})",
-                            reply.log_length,
                             snapshot.len(),
                         ),
                     );
                 }
                 log(format!(
-                    "verify_phase: bridge chain check OK: log_length={}",
-                    reply.log_length
+                    "verify_phase: bridge chain check OK: get_total_tx={chain_length}"
                 ));
             }
             Err((code, msg)) => {
                 return fail(
                     "Verifying",
-                    format!("icrc3_get_blocks failed: {code:?} {msg}"),
+                    format!("get_total_tx failed: {code:?} {msg}"),
                 );
             }
         }
@@ -1512,18 +1503,6 @@ async fn verify_phase() -> Result<Phase, String> {
     });
     log("verify_phase: DONE");
     Ok(with_state(|s| s.phase.clone()))
-}
-
-/// Minimal shape of the rust ledger's `icrc3_get_blocks` reply — we only read
-/// `log_length` here; the bridge-walk assertions live in the harness where
-/// they can drive the full archived_blocks callback chain.
-#[derive(CandidType, Deserialize, Debug)]
-struct Icrc3GetBlocksReply {
-    log_length: Nat,
-    #[serde(default)]
-    blocks: Vec<candid::Reserved>,
-    #[serde(default)]
-    archived_blocks: Vec<candid::Reserved>,
 }
 
 /// Convert a candid Nat to u64. Used at the external_archives splice and the

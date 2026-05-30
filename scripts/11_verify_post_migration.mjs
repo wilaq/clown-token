@@ -98,10 +98,45 @@ const rustIdl = ({ IDL }) => {
     set_paused: IDL.Func([IDL.Bool], [Result], []),
     import_balances: IDL.Func([IDL.Vec(IDL.Tuple(Account, IDL.Nat))], [Result], []),
     icrc1_transfer: IDL.Func([TransferArg], [IDL.Variant({ Ok: IDL.Nat, Err: TransferError })], []),
-    // ICRC-3 archive surface. Both icrc3_get_blocks and icrc3_get_archives on
-    // the rust ledger are declared as `query` (not composite_query) per
-    // ledger.did, so we annotate likewise to use the regular query ingress.
-    icrc3_get_blocks: IDL.Func([IDL.Vec(icrc3.GetBlocksArg)], [icrc3.GetBlocksResult], ["query"]),
+    // ICRC-2 surface — required by the ICRC-2 spec; the patched rust ledger
+    // inherits these from dfinity's upstream and our patches don't gate them
+    // beyond the standard transfer-class `paused` flag (cleared by proposal #3).
+    icrc2_approve: IDL.Func(
+      [IDL.Record({
+        from_subaccount: IDL.Opt(Sub),
+        spender: Account,
+        amount: IDL.Nat,
+        expected_allowance: IDL.Opt(IDL.Nat),
+        expires_at: IDL.Opt(IDL.Nat64),
+        fee: IDL.Opt(IDL.Nat),
+        memo: IDL.Opt(IDL.Vec(IDL.Nat8)),
+        created_at_time: IDL.Opt(IDL.Nat64),
+      })],
+      [IDL.Variant({
+        Ok: IDL.Nat,
+        Err: IDL.Variant({
+          BadFee: IDL.Record({ expected_fee: IDL.Nat }),
+          InsufficientFunds: IDL.Record({ balance: IDL.Nat }),
+          AllowanceChanged: IDL.Record({ current_allowance: IDL.Nat }),
+          Expired: IDL.Record({ ledger_time: IDL.Nat64 }),
+          TooOld: IDL.Null,
+          CreatedInFuture: IDL.Record({ ledger_time: IDL.Nat64 }),
+          Duplicate: IDL.Record({ duplicate_of: IDL.Nat }),
+          TemporarilyUnavailable: IDL.Null,
+          GenericError: IDL.Record({ error_code: IDL.Nat, message: IDL.Text }),
+        }),
+      })],
+      [],
+    ),
+    icrc2_allowance: IDL.Func(
+      [IDL.Record({ account: Account, spender: Account })],
+      [IDL.Record({ allowance: IDL.Nat, expires_at: IDL.Opt(IDL.Nat64) })],
+      ["query"],
+    ),
+    // ICRC-3 archive surface. CLOWN-patch: icrc3_get_blocks is now
+    // composite_query (the ledger walks archived_blocks callbacks itself
+    // and returns a flat response). icrc3_get_archives stays plain query.
+    icrc3_get_blocks: IDL.Func([IDL.Vec(icrc3.GetBlocksArg)], [icrc3.GetBlocksResult], ["composite_query"]),
     icrc3_get_archives: IDL.Func([icrc3.GetArchivesArgs], [IDL.Vec(icrc3.ArchiveInfo)], ["query"]),
   });
 };
@@ -239,6 +274,56 @@ async function main() {
   }
   report.checks.transfer_after_unpause = transferAfterUnpauseOk;
 
+  // 9b) ICRC-2 smoke test: alice approves default to spend 5000, then we
+  //     read the allowance back. Confirms the patched rust ledger's ICRC-2
+  //     surface (icrc2_approve + icrc2_allowance) is wired through correctly
+  //     post-migration. We don't run icrc2_transfer_from because alice needs
+  //     to first approve herself enough headroom (icrc2_approve takes a fee
+  //     out of alice's balance just like a transfer would).
+  let icrc2Report = {};
+  let icrc2ApproveOk = false;
+  let icrc2AllowanceMatches = false;
+  if (report.checks.unpause_ok) {
+    try {
+      const aliceIdentity = loadDfxIdentity("alice");
+      const aliceActor = Actor.createActor(rustIdl, {
+        agent: await localAgent(aliceIdentity),
+        canisterId,
+      });
+      const aliceP = aliceIdentity.getPrincipal();
+      const defaultP = id.getPrincipal();
+      const approveAmount = 5_000n;
+      const approveTx = await aliceActor.icrc2_approve({
+        from_subaccount: [],
+        spender: { owner: defaultP, subaccount: [] },
+        amount: approveAmount,
+        expected_allowance: [],
+        expires_at: [],
+        fee: [],
+        memo: [],
+        created_at_time: [],
+      });
+      icrc2Report.approve = approveTx;
+      icrc2ApproveOk = "Ok" in approveTx;
+      if (icrc2ApproveOk) {
+        const allowance = await ledger.icrc2_allowance({
+          account: { owner: aliceP, subaccount: [] },
+          spender: { owner: defaultP, subaccount: [] },
+        });
+        icrc2Report.allowance = {
+          allowance: allowance.allowance.toString(),
+          expires_at: allowance.expires_at.length ? allowance.expires_at[0].toString() : null,
+        };
+        icrc2AllowanceMatches = allowance.allowance === approveAmount;
+      }
+    } catch (e) {
+      icrc2Report.threw = String(e?.message || e);
+    }
+  }
+  report.checks.icrc2_approve_ok = icrc2ApproveOk;
+  report.checks.icrc2_allowance_matches = icrc2AllowanceMatches;
+  report.icrc2 = icrc2Report;
+
   // 10) block-index continuity (only if the bridge was wired in 02b).
   //
   // We perform three ICRC-3 reads and one icrc3_get_archives call:
@@ -285,7 +370,15 @@ async function main() {
         validBtypes.includes(bt),
       );
 
-      report.checks.icrc3_first5_via_bridge = icrc3Report.first5_archived_blocks > 0;
+      // Pre-composite-query, the bridge served these 5 blocks via a single
+      // archived_blocks callback entry (first5_archived_blocks == 1).
+      // Post-composite-query, the rust ledger walks that callback itself and
+      // returns blocks inline (first5_archived_blocks == 0, first5_inline_blocks == 5).
+      // Both routes are valid bridge-served behaviour — the check succeeds
+      // if we got the 5 blocks back, by either path. The phash_null +
+      // btypes_valid checks below independently confirm bridge provenance
+      // (those properties are unique to bridge-translated blocks).
+      report.checks.icrc3_first5_via_bridge = first5.length === 5;
       report.checks.icrc3_first5_phash_null = icrc3Report.first5_phash_null;
       report.checks.icrc3_first5_btypes_valid = icrc3Report.first5_btypes_valid;
 
@@ -344,6 +437,20 @@ async function main() {
         icrc3Report.walk_window = { start: start.toString(), length: walkLen.toString() };
         icrc3Report.walk_inline_blocks = respWalk.blocks.length;
         icrc3Report.walk_archived_callbacks = respWalk.archived_blocks.length;
+
+        // CLOWN-patch: icrc3_get_blocks is composite_query and walks archives
+        // itself, so a single response should contain ALL blocks for the
+        // window (archived_blocks empty, blocks complete). Assert the flat-
+        // response shape — this is the visible benefit of the
+        // composite-query change.
+        report.checks.icrc3_response_fully_inlined =
+          respWalk.archived_blocks.length === 0 &&
+          BigInt(respWalk.blocks.length) === walkLen;
+
+        // Keep walkAndCollect as the slow-path fallback so the test also
+        // covers spec-strict clients (any client that walks
+        // `archived_blocks` should still work — when it's empty, they
+        // observe everything is already inline).
         const walked = await walkAndCollect(IDL, await localAgent(id), args, respWalk);
         icrc3Report.walk_collected = walked.length;
         icrc3Report.walk_ids = walked.map((b) => b.id.toString());
@@ -369,6 +476,7 @@ async function main() {
         log(`[icrc3] N=${NB} too small for three-tier walk; skipping`);
         report.checks.icrc3_three_tier_contiguous = true;
         report.checks.icrc3_three_tier_straddles = true;
+        report.checks.icrc3_response_fully_inlined = true;
       }
     } catch (e) {
       log(`[icrc3] walk threw partway through: ${e?.stack || e}`);
@@ -383,6 +491,7 @@ async function main() {
         "icrc3_three_tiers_present",
         "icrc3_three_tier_contiguous",
         "icrc3_three_tier_straddles",
+        "icrc3_response_fully_inlined",
       ];
       for (const k of keys) {
         if (typeof report.checks[k] === "undefined") report.checks[k] = false;

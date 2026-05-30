@@ -33,7 +33,7 @@ index 658e448..90a2f6b 100644
      /// The number of blocks which, when exceeded, will trigger an archiving
      /// operation.
 diff --git a/rs/ledger_suite/icrc1/ledger/ledger.did b/rs/ledger_suite/icrc1/ledger/ledger.did
-index 7cb5f71..567ec3e 100644
+index 7cb5f71..be8ddef 100644
 --- a/rs/ledger_suite/icrc1/ledger/ledger.did
 +++ b/rs/ledger_suite/icrc1/ledger/ledger.did
 @@ -117,9 +117,40 @@ type InitArgs = record {
@@ -118,6 +118,21 @@ index 7cb5f71..567ec3e 100644
    get_transactions : (GetTransactionsRequest) -> (GetTransactionsResponse) query;
    get_blocks : (GetBlocksArgs) -> (GetBlocksResponse) query;
    get_data_certificate : () -> (DataCertificate) query;
+@@ -571,7 +628,13 @@ service : (ledger_arg : LedgerArg) -> {
+ 
+   icrc3_get_archives : (GetArchivesArgs) -> (GetArchivesResult) query;
+   icrc3_get_tip_certificate : () -> (opt ICRC3DataCertificate) query;
+-  icrc3_get_blocks : (vec GetBlocksArgs) -> (GetBlocksResult) query;
++  // CLOWN-patch: composite_query lets the ledger walk archived_blocks
++  // callbacks itself and return a flat response — 1 ingress round trip
++  // instead of 1+N. Strict-spec clients still work; any archive range we
++  // couldn't inline (call failed, response too large, or 200-block aggregate
++  // cap hit) stays in archived_blocks with its callback hint. See
++  // MIGRATION_RUNBOOK.md "ICRC-3 composite-query aggregation".
++  icrc3_get_blocks : (vec GetBlocksArgs) -> (GetBlocksResult) composite_query;
+   icrc3_supported_block_types : () -> (vec record { block_type : text; url : text }) query;
+ 
+   icrc21_canister_call_consent_message : (icrc21_consent_message_request) -> (icrc21_consent_message_response);
 diff --git a/rs/ledger_suite/icrc1/ledger/src/lib.rs b/rs/ledger_suite/icrc1/ledger/src/lib.rs
 index 5d6cb33..1a25fb3 100644
 --- a/rs/ledger_suite/icrc1/ledger/src/lib.rs
@@ -370,7 +385,7 @@ index 5d6cb33..1a25fb3 100644
              let amount = Tokens::try_from(balance.clone()).unwrap_or_else(|e| {
                  panic!("failed to convert initial balance {balance} to tokens: {e}")
 diff --git a/rs/ledger_suite/icrc1/ledger/src/main.rs b/rs/ledger_suite/icrc1/ledger/src/main.rs
-index e166531..54e7d56 100644
+index e166531..3ed6d19 100644
 --- a/rs/ledger_suite/icrc1/ledger/src/main.rs
 +++ b/rs/ledger_suite/icrc1/ledger/src/main.rs
 @@ -16,7 +16,7 @@ use ic_icrc1::{
@@ -659,6 +674,91 @@ index e166531..54e7d56 100644
      let block_idx = icrc2_approve_not_async(ic_cdk::api::caller(), arg)?;
  
      // NB. we need to set the certified data before the first async call to make sure that the
+@@ -957,9 +1197,81 @@ fn icrc3_supported_block_types() -> Vec<icrc_ledger_types::icrc3::blocks::Suppor
+     ]
+ }
+ 
+-#[query]
+-fn icrc3_get_blocks(args: Vec<GetBlocksRequest>) -> GetBlocksResult {
+-    Access::with_ledger(|ledger| ledger.icrc3_get_blocks(args))
++/// CLOWN-patch: ICRC-3 spec defines `icrc3_get_blocks` as a plain `query`,
++/// returning `{blocks (inline), archived_blocks: [{args, callback}]}` where
++/// the client walks each `callback` to fetch archived ranges itself
++/// (1 + N round trips for N archives). We promote it to `composite_query`
++/// and walk those callbacks INSIDE the ledger, returning a flat response.
++/// Result: 1 ingress round trip for the client.
++///
++/// This is a deliberate, opt-in deviation from the ICRC-3 wire spec —
++/// documented in MIGRATION_RUNBOOK.md "ICRC-3 composite-query aggregation".
++/// Spec-strict clients still work: any archive range we couldn't inline
++/// (call failed, response too large, or our 200-block aggregate cap hit)
++/// stays in `archived_blocks` with the callback hint, exactly as the spec
++/// requires. So the API is a strict superset of the spec — clients that
++/// expect to walk `archived_blocks` still can; clients that don't, don't
++/// have to.
++const MAX_AGGREGATED_BLOCKS: usize = 200;
++#[query(composite = true)]
++async fn icrc3_get_blocks(args: Vec<GetBlocksRequest>) -> GetBlocksResult {
++    // 1) Synchronously compute the local + per-archive split using the
++    //    existing ledger logic — produces inline `blocks` (up to local cap
++    //    100) and `archived_blocks` callback hints for the rest.
++    let split = Access::with_ledger(|ledger| ledger.icrc3_get_blocks(args));
++    let GetBlocksResult {
++        log_length,
++        mut blocks,
++        archived_blocks,
++    } = split;
++
++    // 2) Try to inline each archived range by calling its archive's own
++    //    `icrc3_get_blocks`. Failed / over-budget entries stay in
++    //    `archived_blocks` for the client to walk per the spec.
++    let mut unfetched: Vec<icrc_ledger_types::icrc3::blocks::ArchivedBlocks> = Vec::new();
++    for archived in archived_blocks.into_iter() {
++        if blocks.len() >= MAX_AGGREGATED_BLOCKS {
++            unfetched.push(archived);
++            continue;
++        }
++        let canister_id = archived.callback.canister_id;
++        let method = archived.callback.method.clone();
++        let call_args = archived.args.clone();
++        let result: Result<(GetBlocksResult,), _> =
++            ic_cdk::api::call::call(canister_id, &method, (call_args,)).await;
++        match result {
++            Ok((archive_resp,)) => {
++                // The archive may also return its OWN `archived_blocks` (a
++                // chained archive). We propagate those upstream so the
++                // caller can walk them; we don't recurse (one hop only —
++                // keeps total response size bounded).
++                let projected = blocks.len() + archive_resp.blocks.len();
++                if projected <= MAX_AGGREGATED_BLOCKS {
++                    blocks.extend(archive_resp.blocks);
++                    for sub_archived in archive_resp.archived_blocks {
++                        unfetched.push(sub_archived);
++                    }
++                } else {
++                    // Inlining this archive's blocks would blow the budget;
++                    // give the client the callback hint instead.
++                    unfetched.push(archived);
++                }
++            }
++            Err(_) => {
++                // Archive call failed (canister frozen, temporarily down,
++                // cross-subnet trap, etc.). Fall back to the spec contract:
++                // give the client the original callback hint so they can
++                // retry on their own schedule.
++                unfetched.push(archived);
++            }
++        }
++    }
++
++    GetBlocksResult {
++        log_length,
++        blocks,
++        archived_blocks: unfetched,
++    }
+ }
+ 
+ #[query]
 diff --git a/rs/ledger_suite/icrc1/wasm/ic-icrc1-archive.wasm.gz b/rs/ledger_suite/icrc1/wasm/ic-icrc1-archive.wasm.gz
 index 156f55c..13f1ed7 100644
 Binary files a/rs/ledger_suite/icrc1/wasm/ic-icrc1-archive.wasm.gz and b/rs/ledger_suite/icrc1/wasm/ic-icrc1-archive.wasm.gz differ
