@@ -35,20 +35,29 @@ type InitArgs = record {
   // the orchestrator's init args so the SNS proposal can audit exactly
   // which wasm bytes will be installed.
   target_wasm_module : blob;
+  // OPTIONAL: enable block-index continuity via an archive bridge canister.
+  // If `Some`, the orchestrator runs a `Bridging` phase between
+  // `SettingReadonly` and `Snapshotting` that fetches the source ledger's
+  // in-memory unarchived buffer and installs the bridge wasm with init
+  // args `{legacy_archive_id, archived_end, unarchived_buffer}`. The
+  // rust ledger is then installed with
+  // `external_archives = [{bridge, 0, N-1}]` so its block-index space
+  // starts at N instead of 0. Pre-allocate the bridge canister id off-
+  // chain (`dfx canister create clown_archive_bridge --no-wallet`) and
+  // transfer controllership to the orchestrator before kicking off the
+  // migration. If `None`, the orchestrator skips Bridging and the new
+  // rust chain starts at index 0 (legacy archive remains separate /
+  // independent).
+  bridge_wasm_module : opt blob;
   // OPTIONAL operator checkpoint. If `Some`, the orchestrator hard-fails
   // unless the snapshot sum equals this exact value — catches "supply changed
   // since the human inspected it". Capture it right before execution, never
   // stale. If `None`, the checkpoint is skipped (the summed-vs-live-supply
   // invariant below is always enforced regardless).
   expected_total_supply : opt nat;
+  bridge_canister_id : opt principal;
   // The motoko CLOWN ledger we're migrating from.
   source_canister_id : principal;
-  // OPTIONAL block-index-continuity wiring. When set, the orchestrator runs
-  // an extra `Bridging` phase between SettingReadonly and Snapshotting that
-  // stands up the archive bridge canister (legacy archive + unarchived
-  // buffer) so the new rust ledger's chain begins at index N instead of 0.
-  bridge_wasm_module : opt blob;
-  bridge_canister_id : opt principal;
 };
 type MetadataValue = variant { Int : int; Nat : nat; Blob : blob; Text : text };
 type Phase = variant {
@@ -58,20 +67,29 @@ type Phase = variant {
   // persisted `batch_offset` until exhausted, then transitions to
   // Finalizing.
   Importing : record { imported_so_far : nat; batch_offset : nat64 };
+  // OPTIONAL block-index-continuity phase. Only entered when
+  // `init.bridge_wasm_module` + `init.bridge_canister_id` are set. The
+  // orchestrator pages the source ledger's in-memory unarchived buffer
+  // (`[archived_end+1, N)`), accumulates it into state, and when the
+  // fetched count matches `N - (archived_end+1)`, installs the bridge
+  // wasm with init args carrying the legacy archive id + the captured
+  // buffer. Resumable: persisted `fetched` counter survives upgrade.
+  Bridging : record { fetched : nat64 };
   Failed : record { error : text; stage : text };
   Done : record { snapshot_supply : nat; new_supply : nat; holders : nat64 };
   Idle;
   SettingReadonly;
-  // OPTIONAL block-index-continuity phase. Only entered when InitArgs has
-  // bridge_wasm_module + bridge_canister_id set. Pages the source ledger's
-  // in-memory unarchived buffer into state, then installs the bridge
-  // canister with init = {legacy_archive_id; archived_end; unarchived_buffer}.
-  Bridging : record { fetched : nat64 };
   Installing;
   // Single call to the new ledger's `finalize_migration` to lock the
   // import phase (one-way Loading → Locked). Transitions to Verifying.
   Finalizing;
   Snapshotting : record { rows_so_far : nat64; offset : nat64 };
+  // Second half of the bridge setup: after the bridge canister is
+  // installed, the orchestrator drives its `pull_chunk` until the bridge
+  // has copied the ENTIRE legacy archive into its own stable store
+  // (verified, offset-corrected). Resumable — the authoritative progress
+  // counter lives on the bridge; `pulled` here is a status mirror.
+  BridgePulling : record { pulled : nat64 };
   Verifying : record { sampled : nat64; mismatches : nat64 };
 };
 type Result = variant { Ok; Err : text };
@@ -110,9 +128,28 @@ service : (InitArgs) -> {
   // migrations where each phase wants explicit operator confirmation, and for
   // driving the bounded snapshot from off-chain.
   execute_phase : () -> (Result_2);
+  // Recovery: clear a stuck BUSY flag. The flag is cleared by a Drop guard on
+  // every normal exit, but a trap in a post-await slice unwinds without
+  // running Drop, leaving BUSY=true committed — after which every
+  // execute_phase/execute_all bounces with "already in flight". Controller-
+  // only. Do NOT call while a genuine execution is still in flight.
+  force_unlock : () -> (Result);
   // Returns the current snapshot in pages. Useful for off-canister inspection
   // after Snapshotting completes and before Installing — operator can spot-check
   // the snapshot before authorising the destructive reinstall.
   get_snapshot_page : (nat64, nat64) -> (vec record { Account; nat }) query;
   get_status : () -> (Status) query;
+  // Recovery: map a terminal `Failed { stage }` back to the phase it failed
+  // in, so the (idempotent, resumable) phase logic can retry after the
+  // operator fixed the underlying cause. Progress that matters is either
+  // persisted outside the phase enum (snapshot rows, bridge buffer) or
+  // reconciled from the target ledger on re-entry (import batch offset), so
+  // restarting a phase never double-applies anything:
+  // - Bridging resumes from the persisted buffer length;
+  // - BridgePulling asks the bridge for its own progress;
+  // - Snapshotting restarts clean (read-only paging on a frozen ledger);
+  // - Installing re-runs install_code (mode=Reinstall — idempotent);
+  // - Importing reconciles batch_offset against the ledger's get_total_tx;
+  // - Finalizing re-checks migration_phase (already-Locked counts as done).
+  reset_failed : () -> (Result_2);
 }

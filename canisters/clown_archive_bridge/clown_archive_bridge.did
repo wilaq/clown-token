@@ -1,4 +1,4 @@
-type Transfer = 
+type Transfer =
  record {
    amount: nat;
    created_at_time: opt nat64;
@@ -7,7 +7,7 @@ type Transfer =
    memo: opt blob;
    to: Account;
  };
-type Transaction = 
+type Transaction =
  record {
    burn: opt Burn;
    index: nat;
@@ -16,14 +16,14 @@ type Transaction =
    timestamp: nat64;
    transfer: opt Transfer;
  };
-type Mint = 
+type Mint =
  record {
    amount: nat;
    created_at_time: opt nat64;
    memo: opt blob;
    to: Account;
  };
-type ICRC3Value = 
+type ICRC3Value =
  variant {
    Array: vec ICRC3Value;
    Blob: blob;
@@ -35,74 +35,156 @@ type ICRC3Value =
    Nat: nat;
    Text: text;
  };
-type GetBlocksResult = 
+type GetBlocksResult =
  record {
    archived_blocks:
     vec
      record {
        args: vec GetBlocksArg;
-       callback: func (vec GetBlocksArg) -> (GetBlocksResult) composite_query;
+       callback: func (vec GetBlocksArg) -> (GetBlocksResult) query;
      };
    blocks: vec BlockWithId;
    log_length: nat;
  };
-type GetBlocksArg = 
+type GetBlocksArg =
  record {
    length: nat;
    start: nat;
  };
-type ClownArchiveBridge = 
+type GetTransactionsRequest =
+ record {
+   length: nat;
+   start: nat;
+ };
+type RustMint =
+ record {
+   amount: nat;
+   created_at_time: opt nat64;
+   fee: opt nat;
+   memo: opt blob;
+   to: Account;
+ };
+type RustBurn =
+ record {
+   amount: nat;
+   created_at_time: opt nat64;
+   fee: opt nat;
+   from: Account;
+   memo: opt blob;
+   spender: opt Account;
+ };
+type RustTransfer =
+ record {
+   amount: nat;
+   created_at_time: opt nat64;
+   fee: opt nat;
+   from: Account;
+   memo: opt blob;
+   spender: opt Account;
+   to: Account;
+ };
+type RustApprove =
+ record {
+   amount: nat;
+   created_at_time: opt nat64;
+   expected_allowance: opt nat;
+   expires_at: opt nat64;
+   fee: opt nat;
+   from: Account;
+   memo: opt blob;
+   spender: Account;
+ };
+type RustFeeCollector =
+ record {
+   caller: opt principal;
+   fee_collector: opt Account;
+   mthd: opt text;
+   ts: opt nat64;
+ };
+type RustTransaction =
+ record {
+   approve: opt RustApprove;
+   burn: opt RustBurn;
+   fee_collector: opt RustFeeCollector;
+   kind: text;
+   mint: opt RustMint;
+   timestamp: nat64;
+   transfer: opt RustTransfer;
+ };
+type RustTransactionRange =
+ record {
+   transactions: vec RustTransaction;
+ };
+type BlockRange =
+ record {
+   blocks: vec ICRC3Value;
+ };
+type PullProgress =
+ record {
+   complete: bool;
+   pulled: nat;
+   total: nat;
+ };
+type PullResult =
+ variant {
+   err: text;
+   ok: PullProgress;
+ };
+type ClownArchiveBridge =
  service {
-   /// Layout introspection so SNS voters / wallets can see what range this
-   /// bridge serves without reading the source.
+   /// Layout + pull-progress introspection.
    get_layout: () ->
     (record {
        archived_end: nat;
        last_index: nat;
        legacy_archive_id: principal;
+       legacy_count: nat;
+       position_offset: nat;
+       pull_complete: bool;
+       pulled: nat;
        unarchived_count: nat;
      }) query;
-   /// ICRC-3 archive callback. Routes per the doc-comment at the top.
-   /// Composite query so we can forward to the legacy archive's own query.
-   icrc3_get_blocks: (args: vec GetBlocksArg) ->
-    (GetBlocksResult) composite_query;
+   /// ICRC-3 archive callback — PLAIN query, serves from the local store.
+   icrc3_get_blocks: (args: vec GetBlocksArg) -> (GetBlocksResult) query;
+   /// Rust ledger's ICRC-1 QueryArchiveFn redirect shape.
+   get_transactions: (req: GetTransactionsRequest) -> (RustTransactionRange) query;
+   /// Rust ledger's legacy QueryBlockArchiveFn redirect shape.
+   get_blocks: (args: GetBlocksArg) -> (BlockRange) query;
+   /// Orchestrator-driven copy of the legacy archive into the local store.
+   pull_chunk: () -> (PullResult);
+   /// "Full node" stub so the rust ledger spawns a fresh archive for new blocks.
+   remaining_capacity: () -> (nat64) query;
+   /// Community cycles top-up.
+   wallet_receive: () -> (record { accepted: nat64 });
  };
-type Burn = 
+type Burn =
  record {
    amount: nat;
    created_at_time: opt nat64;
    from: Account;
    memo: opt blob;
  };
-type BlockWithId = 
+type BlockWithId =
  record {
    block: ICRC3Value;
    id: nat;
  };
-type Account = 
+type Account =
  record {
    owner: principal;
    subaccount: opt blob;
  };
-/// CLOWN archive bridge — exposes the historical motoko archive
-/// (`tgok4-haaaa-aaaal-ajl2a-cai` on mainnet) + the unarchived live buffer
-/// captured by the migration orchestrator at the migration moment, as an
-/// ICRC-3 archive node that the new rust ICRC ledger pre-seeds into its
-/// callback registry.
-/// 
-/// Routes per request `{start; length}`:
-///   - `[start, min(end, archived_end+1))` → forward to the legacy archive's
-///     `get_transactions` (composite query), translate each motoko
-///     `Transaction` into an ICRC-3 `Block` (a Map with `phash` omitted,
-///     lowercased `btype`, the operation as a nested `Map`).
-///   - `[archived_end+1, min(end, last_index+1))` → serve from the
-///     orchestrator-supplied `unarchived_buffer` baked into install args.
-///   - anything past `last_index` → empty (out of range; rust ledger only
-///     points at us for `[0, last_index]`).
-/// 
-/// This is a READ-ONLY canister; no append / write methods exposed.
+/// CLOWN archive bridge v2 — self-contained store. After install the
+/// orchestrator drives `pull_chunk` until the bridge holds a verified,
+/// offset-corrected copy of the entire legacy archive; every read is then
+/// served locally as a PLAIN query:
+///   - [0, position_offset-1]          → pre-existing hole, served empty
+///   - [position_offset, archived_end] → pulled copy of the legacy archive
+///   - [archived_end+1, last_index]    → orchestrator-baked live buffer
+///   - past last_index                 → empty
 service : (init: record {
                    archived_end: nat;
                    legacy_archive_id: principal;
+                   position_offset: nat;
                    unarchived_buffer: vec Transaction;
                  }) -> ClownArchiveBridge

@@ -149,7 +149,50 @@ struct LegacyGetTransactionsResponse {
 struct BridgeInitArgs {
     legacy_archive_id: Principal,
     archived_end: Nat,
+    /// Global tx id held at legacy-archive position 0. Mainnet tgok4 is
+    /// POSITION-indexed with offset 2001 (its first_tx was never set and
+    /// global txs [0, 2000] were lost to an abandoned first archive) —
+    /// measured live 2026-07-23 and re-derived at freeze time as
+    /// `K - legacy.total_transactions()`.
+    position_offset: Nat,
     unarchived_buffer: Vec<LegacyTransaction>,
+}
+
+/// Bridge `pull_chunk` progress reply (`Result<PullProgress, Text>` on the
+/// motoko side — lowercase ok/err tags).
+#[derive(CandidType, Deserialize, Debug)]
+struct PullProgress {
+    pulled: Nat,
+    total: Nat,
+    complete: bool,
+}
+
+#[derive(CandidType, Deserialize, Debug)]
+enum MotokoPullResult {
+    #[serde(rename = "ok")]
+    Ok(PullProgress),
+    #[serde(rename = "err")]
+    Err(String),
+}
+
+/// Bridge `get_layout` reply.
+#[derive(CandidType, Deserialize, Debug)]
+struct BridgeLayout {
+    legacy_archive_id: Principal,
+    archived_end: Nat,
+    position_offset: Nat,
+    legacy_count: Nat,
+    pulled: Nat,
+    pull_complete: bool,
+    unarchived_count: Nat,
+    last_index: Nat,
+}
+
+/// The patched rust ledger's `migration_phase()` reply.
+#[derive(CandidType, Deserialize, Debug, PartialEq)]
+enum LedgerMigrationPhase {
+    Loading,
+    Locked,
 }
 
 /// Mirrors `ExternalArchiveEntry` in the patched rust ledger
@@ -309,6 +352,14 @@ pub enum Phase {
     Bridging {
         fetched: u64,
     },
+    /// Second half of the bridge setup: after the bridge canister is
+    /// installed, the orchestrator drives its `pull_chunk` until the bridge
+    /// has copied the ENTIRE legacy archive into its own stable store
+    /// (verified, offset-corrected). Resumable — the authoritative progress
+    /// counter lives on the bridge; `pulled` here is a status mirror.
+    BridgePulling {
+        pulled: u64,
+    },
     Snapshotting {
         offset: u64,
         rows_so_far: u64,
@@ -362,6 +413,10 @@ struct State {
     bridge_archived_end: Option<Nat>,         // K-1: last index in legacy archive (inclusive)
     bridge_legacy_archive: Option<Principal>, // tgok4-… on mainnet, mock on rehearsal
     bridge_unarchived_buffer: Vec<LegacyTransaction>, // [K, N) txs, accumulated chunk-by-chunk
+    /// Global tx id at legacy-archive position 0, derived at freeze time as
+    /// `K - legacy.total_transactions()` (2001 on mainnet). Passed to the
+    /// bridge so it maps positions → global ids when pulling.
+    bridge_position_offset: Option<Nat>,
 }
 
 impl State {
@@ -376,6 +431,7 @@ impl State {
             bridge_archived_end: None,
             bridge_legacy_archive: None,
             bridge_unarchived_buffer: Vec::new(),
+            bridge_position_offset: None,
         }
     }
 
@@ -499,6 +555,7 @@ type PersistedState = (
     Option<Nat>,             // bridge_archived_end
     Option<Principal>,       // bridge_legacy_archive
     Vec<LegacyTransaction>,  // bridge_unarchived_buffer
+    Option<Nat>,             // bridge_position_offset
 );
 
 #[pre_upgrade]
@@ -515,6 +572,7 @@ fn pre_upgrade() {
             state.bridge_archived_end.clone(),
             state.bridge_legacy_archive,
             state.bridge_unarchived_buffer.clone(),
+            state.bridge_position_offset.clone(),
         )
     });
     ic_cdk::storage::stable_save((packed,)).expect("stable_save failed");
@@ -533,6 +591,7 @@ fn post_upgrade() {
         bridge_archived_end,
         bridge_legacy_archive,
         bridge_unarchived_buffer,
+        bridge_position_offset,
     ) = packed;
     STATE.with(|s| {
         *s.borrow_mut() = Some(State {
@@ -544,6 +603,7 @@ fn post_upgrade() {
             bridge_archived_end,
             bridge_legacy_archive,
             bridge_unarchived_buffer,
+            bridge_position_offset,
         });
     });
 }
@@ -588,6 +648,7 @@ async fn advance_one() -> Result<Phase, String> {
         Phase::Idle => set_readonly_phase().await,
         Phase::SettingReadonly => set_readonly_phase().await,
         Phase::Bridging { .. } => bridging_phase().await,
+        Phase::BridgePulling { .. } => bridge_pulling_phase().await,
         Phase::Snapshotting { .. } => snapshot_phase().await,
         Phase::Installing => install_phase().await,
         Phase::Importing { .. } => import_phase().await,
@@ -647,9 +708,11 @@ async fn abort_and_restore_source() -> Result<(), String> {
     ) {
         return Err(format!("Cannot abort from phase {phase:?}"));
     }
-    // Bridging / Snapshotting are abortable. Aborting from Bridging just
-    // discards the partially accumulated buffer; the bridge canister has not
-    // yet been install_code'd (that happens only when the buffer is complete).
+    // Bridging / BridgePulling / Snapshotting are abortable: nothing
+    // destructive has touched the source ledger yet. Aborting from Bridging
+    // discards the partially accumulated buffer; aborting from BridgePulling
+    // leaves the (harmless, read-only) bridge canister partially populated —
+    // a rerun reinstalls it from scratch.
     let source = with_state(|s| s.init.source_canister_id);
     let res: Result<(MotokoResult,), _> =
         ic_cdk::call(source, "set_readonly", (false,)).await;
@@ -663,12 +726,71 @@ async fn abort_and_restore_source() -> Result<(), String> {
                 s.bridge_archived_end = None;
                 s.bridge_legacy_archive = None;
                 s.bridge_unarchived_buffer.clear();
+                s.bridge_position_offset = None;
             });
             Ok(())
         }
         Ok((MotokoResult::Err(e),)) => Err(format!("source rejected set_readonly: {e}")),
         Err((code, msg)) => Err(format!("call failed: {code:?} {msg}")),
     }
+}
+
+/// Recovery: map a terminal `Failed { stage }` back to the phase it failed
+/// in, so the (idempotent, resumable) phase logic can retry after the
+/// operator fixed the underlying cause. Progress that matters is either
+/// persisted outside the phase enum (snapshot rows, bridge buffer) or
+/// reconciled from the target ledger on re-entry (import batch offset), so
+/// restarting a phase never double-applies anything:
+///   - Bridging resumes from the persisted buffer length;
+///   - BridgePulling asks the bridge for its own progress;
+///   - Snapshotting restarts clean (read-only paging on a frozen ledger);
+///   - Installing re-runs install_code (mode=Reinstall — idempotent);
+///   - Importing reconciles batch_offset against the ledger's get_total_tx;
+///   - Finalizing re-checks migration_phase (already-Locked counts as done).
+#[update]
+async fn reset_failed() -> Result<Phase, String> {
+    assert_caller_is_controller().await?;
+    let _guard = busy_lock()?;
+    let phase = with_state(|s| s.phase.clone());
+    let stage = match phase {
+        Phase::Failed { stage, .. } => stage,
+        other => return Err(format!("reset_failed: phase is {other:?}, not Failed")),
+    };
+    let resumed = match stage.as_str() {
+        "SettingReadonly" => Phase::Idle,
+        "Bridging" => Phase::Bridging {
+            fetched: with_state(|s| s.bridge_unarchived_buffer.len() as u64),
+        },
+        "BridgePulling" => Phase::BridgePulling { pulled: 0 },
+        "Snapshotting" => {
+            with_state_mut(|s| s.snapshot.clear());
+            Phase::Snapshotting { offset: 0, rows_so_far: 0 }
+        }
+        "Installing" => Phase::Installing,
+        "Importing" => Phase::Importing {
+            batch_offset: 0,
+            imported_so_far: Nat::from(0u64),
+        },
+        "Finalizing" => Phase::Finalizing,
+        "Verifying" => Phase::Verifying { sampled: 0, mismatches: 0 },
+        other => return Err(format!("reset_failed: unknown stage '{other}'")),
+    };
+    with_state_mut(|s| s.phase = resumed.clone());
+    log(format!("reset_failed: Failed({stage}) -> {resumed:?}"));
+    Ok(resumed)
+}
+
+/// Recovery: clear a stuck BUSY flag. The flag is cleared by a Drop guard on
+/// every normal exit, but a trap in a post-await slice unwinds without
+/// running Drop, leaving BUSY=true committed — after which every
+/// execute_phase/execute_all bounces with "already in flight". Controller-
+/// only. Do NOT call while a genuine execution is still in flight.
+#[update]
+async fn force_unlock() -> Result<(), String> {
+    assert_caller_is_controller().await?;
+    BUSY.with(|b| *b.borrow_mut() = false);
+    log("force_unlock: BUSY flag cleared");
+    Ok(())
 }
 
 // ===========================================================================
@@ -685,8 +807,10 @@ async fn set_readonly_phase() -> Result<Phase, String> {
     match res {
         Ok((MotokoResult::Ok,)) => {}
         Ok((MotokoResult::Err(e),)) => return fail("SettingReadonly", e),
+        // Transport-level failure (SysTransient, queue full, …): retryable.
+        // Leave the phase as-is and surface the error; the driver re-invokes.
         Err((code, msg)) => {
-            return fail("SettingReadonly", format!("call failed: {code:?} {msg}"));
+            return Err(format!("set_readonly call failed (retryable): {code:?} {msg}"));
         }
     }
 
@@ -746,16 +870,65 @@ async fn set_readonly_phase() -> Result<Phase, String> {
             // archived_end = K - 1 (inclusive last index in legacy archive)
             k.clone() - Nat::from(1u64)
         };
+
+        // ---- legacy archive layout probe (the "2001 offset") ----
+        //
+        // Mainnet tgok4 is POSITION-indexed: its `first_tx` was never set
+        // (reads 0) and position 0 holds global tx id 2001 — global txs
+        // [0, 2000] were lost to an abandoned first archive. Derive the
+        // offset as K - total_transactions() and hand it to the bridge so
+        // its pull maps positions → global ids correctly. Hard assertions:
+        // first_tx must be 0 (nonzero would shift the position math) and
+        // the archive cannot hold more txs than the ledger thinks are
+        // archived.
+        let (legacy_total,): (Nat,) =
+            ic_cdk::call(legacy_archive, "total_transactions", ())
+                .await
+                .map_err(|(c, m)| format!("legacy total_transactions failed: {c:?} {m}"))?;
+        let (legacy_first_tx,): (Nat,) =
+            ic_cdk::call(legacy_archive, "get_first_tx", ())
+                .await
+                .map_err(|(c, m)| format!("legacy get_first_tx failed: {c:?} {m}"))?;
+        if legacy_first_tx != Nat::from(0u64) {
+            return fail(
+                "SettingReadonly",
+                format!(
+                    "legacy archive {legacy_archive} has first_tx={legacy_first_tx} != 0; \
+                     the position math in the bridge pull assumes first_tx == 0 — \
+                     re-verify the archive layout before migrating"
+                ),
+            );
+        }
+        if legacy_total > k {
+            return fail(
+                "SettingReadonly",
+                format!(
+                    "legacy archive holds {legacy_total} txs but the ledger only \
+                     counts K={k} archived — layout inconsistent"
+                ),
+            );
+        }
+        if legacy_total == Nat::from(0u64) {
+            return fail(
+                "SettingReadonly",
+                format!("legacy archive {legacy_archive} reports 0 stored txs; nothing to bridge"),
+            );
+        }
+        let position_offset = k.clone() - legacy_total.clone();
+
         with_state_mut(|s| {
             s.bridge_chain_cutoff = Some(n.clone());
             s.bridge_archived_end = Some(archived_end.clone());
             s.bridge_legacy_archive = Some(legacy_archive);
+            s.bridge_position_offset = Some(position_offset.clone());
             s.bridge_unarchived_buffer.clear();
             s.phase = Phase::Bridging { fetched: 0 };
         });
         log(format!(
             "set_readonly_phase: source frozen; chain layout N={n} K={k} \
-             archived_end={archived_end} legacy_archive={legacy_archive}; \
+             archived_end={archived_end} legacy_archive={legacy_archive} \
+             legacy_total={legacy_total} position_offset={position_offset} \
+             (global ids [0, {position_offset}) are the pre-existing hole); \
              transitioning to Bridging"
         ));
     } else {
@@ -799,7 +972,7 @@ const BRIDGE_FETCH_CHUNK: u64 = 1_000;
 const BRIDGE_CHUNKS_PER_CALL: u64 = 4;
 
 async fn bridging_phase() -> Result<Phase, String> {
-    let (source, archived_end, cutoff_n, legacy_archive, bridge_id, bridge_wasm) =
+    let (source, archived_end, cutoff_n, legacy_archive, bridge_id, bridge_wasm, position_offset) =
         with_state(|s| {
             (
                 s.init.source_canister_id,
@@ -808,20 +981,22 @@ async fn bridging_phase() -> Result<Phase, String> {
                 s.bridge_legacy_archive,
                 s.init.bridge_canister_id,
                 s.init.bridge_wasm_module.clone(),
+                s.bridge_position_offset.clone(),
             )
         });
-    let (archived_end, cutoff_n, legacy_archive, bridge_id, bridge_wasm) = match (
+    let (archived_end, cutoff_n, legacy_archive, bridge_id, bridge_wasm, position_offset) = match (
         archived_end,
         cutoff_n,
         legacy_archive,
         bridge_id,
         bridge_wasm,
+        position_offset,
     ) {
-        (Some(a), Some(n), Some(la), Some(b), Some(w)) => (a, n, la, b, w),
+        (Some(a), Some(n), Some(la), Some(b), Some(w), Some(p)) => (a, n, la, b, w, p),
         _ => {
             return fail(
                 "Bridging",
-                "bridge layout / wasm / canister id not populated in state"
+                "bridge layout / wasm / canister id / position offset not populated in state"
                     .into(),
             );
         }
@@ -923,11 +1098,12 @@ async fn bridging_phase() -> Result<Phase, String> {
             ic_cdk::call(source, "get_transactions", (req,)).await;
         let (page,) = match resp {
             Ok(p) => p,
+            // Transport-level failure: retryable — progress up to here is
+            // already persisted in the phase counter + buffer.
             Err((code, msg)) => {
-                return fail(
-                    "Bridging",
-                    format!("source.get_transactions failed at start={start}: {code:?} {msg}"),
-                );
+                return Err(format!(
+                    "source.get_transactions failed at start={start} (retryable): {code:?} {msg}"
+                ));
             }
         };
         let received = page.transactions.len() as u64;
@@ -997,13 +1173,15 @@ async fn bridging_phase() -> Result<Phase, String> {
     let bridge_init = BridgeInitArgs {
         legacy_archive_id: legacy_archive,
         archived_end: archived_end.clone(),
+        position_offset: position_offset.clone(),
         unarchived_buffer: with_state(|s| s.bridge_unarchived_buffer.clone()),
     };
     let encoded = candid::encode_one(&bridge_init)
         .map_err(|e| format!("encode BridgeInitArgs failed: {e}"))?;
     log(format!(
         "bridging_phase: installing bridge {bridge_id} (wasm {} B + init {} B; \
-         archived_end={archived_end}, unarchived_buffer={total_buffered} txs)",
+         archived_end={archived_end}, position_offset={position_offset}, \
+         unarchived_buffer={total_buffered} txs)",
         bridge_wasm.len(),
         encoded.len(),
     ));
@@ -1015,24 +1193,111 @@ async fn bridging_phase() -> Result<Phase, String> {
     };
     match ic_cdk::api::management_canister::main::install_code(install_args).await {
         Ok(()) => {
-            log("bridging_phase: bridge install_code succeeded; transitioning to Snapshotting");
+            log("bridging_phase: bridge install_code succeeded; transitioning to BridgePulling");
             with_state_mut(|s| {
-                s.phase = Phase::Snapshotting {
-                    offset: 0,
-                    rows_so_far: 0,
-                };
-                s.snapshot.clear();
+                s.phase = Phase::BridgePulling { pulled: 0 };
                 // Keep bridge_unarchived_buffer in state for now — it makes
                 // post-mortem diffing easy, and stable memory has room. (At
                 // most ~280 KB for mainnet CLOWN.) Cleared on abort.
             });
             Ok(with_state(|s| s.phase.clone()))
         }
-        Err((code, msg)) => fail(
-            "Bridging",
-            format!("bridge install_code failed: {code:?} {msg}"),
-        ),
+        // install_code is mode=Reinstall — idempotent, so a transport-level
+        // failure is retryable (re-entering Bridging with fetched==buffer_len
+        // skips straight back here).
+        Err((code, msg)) => Err(format!(
+            "bridge install_code failed (retryable): {code:?} {msg}"
+        )),
     }
+}
+
+/// Max pull_chunk rounds per execute_phase invocation. Each bridge-side call
+/// pulls up to 4 × 1000 txs, so one orchestrator round moves ≤ 32k txs;
+/// mainnet's ~234k legacy txs complete in ~8 rounds (the off-chain driver
+/// loops execute_phase).
+const BRIDGE_PULL_ROUNDS_PER_CALL: u64 = 8;
+
+async fn bridge_pulling_phase() -> Result<Phase, String> {
+    let (bridge_id, cutoff_n) = with_state(|s| (s.init.bridge_canister_id, s.bridge_chain_cutoff.clone()));
+    let (bridge_id, cutoff_n) = match (bridge_id, cutoff_n) {
+        (Some(b), Some(n)) => (b, n),
+        _ => {
+            return fail(
+                "BridgePulling",
+                "bridge canister id / chain cutoff not populated in state".into(),
+            );
+        }
+    };
+
+    let mut rounds = 0u64;
+    loop {
+        let resp: Result<(MotokoPullResult,), _> =
+            ic_cdk::call(bridge_id, "pull_chunk", ()).await;
+        let progress = match resp {
+            Ok((MotokoPullResult::Ok(p),)) => p,
+            // Logical error from the bridge (index mismatch, short archive):
+            // the history mapping is wrong — do NOT proceed.
+            Ok((MotokoPullResult::Err(e),)) => {
+                return fail("BridgePulling", format!("bridge.pull_chunk: {e}"));
+            }
+            // Transport-level failure: retryable; the bridge tracks its own
+            // progress so nothing is lost.
+            Err((code, msg)) => {
+                return Err(format!("pull_chunk call failed (retryable): {code:?} {msg}"));
+            }
+        };
+        let pulled = nat_to_u64_or_fail(&progress.pulled)?;
+        with_state_mut(|s| s.phase = Phase::BridgePulling { pulled });
+        if progress.complete {
+            break;
+        }
+        rounds += 1;
+        if rounds >= BRIDGE_PULL_ROUNDS_PER_CALL {
+            log(format!(
+                "bridge_pulling_phase: progress {}/{} legacy txs pulled",
+                progress.pulled, progress.total
+            ));
+            return Ok(with_state(|s| s.phase.clone()));
+        }
+    }
+
+    // ---- pull complete: verify the bridge's declared layout ----
+    let (layout,): (BridgeLayout,) = ic_cdk::call(bridge_id, "get_layout", ())
+        .await
+        .map_err(|(c, m)| format!("bridge get_layout failed (retryable): {c:?} {m}"))?;
+    if !layout.pull_complete {
+        return fail(
+            "BridgePulling",
+            format!(
+                "bridge reports pull_complete=false after complete pull \
+                 (pulled={} legacy_count={})",
+                layout.pulled, layout.legacy_count
+            ),
+        );
+    }
+    let expected_last = cutoff_n.clone() - Nat::from(1u64);
+    if layout.last_index != expected_last {
+        return fail(
+            "BridgePulling",
+            format!(
+                "bridge last_index={} but expected N-1={expected_last}",
+                layout.last_index
+            ),
+        );
+    }
+    log(format!(
+        "bridge_pulling_phase: complete — bridge serves [0, {}] locally \
+         (hole [0, {}), legacy copy {} txs, buffer {} txs); transitioning to Snapshotting",
+        layout.last_index, layout.position_offset, layout.legacy_count, layout.unarchived_count
+    ));
+    with_state_mut(|s| {
+        s.phase = Phase::Snapshotting {
+            offset: 0,
+            rows_so_far: 0,
+        };
+        s.snapshot.clear();
+    });
+    Ok(with_state(|s| s.phase.clone()))
 }
 
 /// Max `list_balances` pages to pull per `snapshot_phase` invocation. Bounds
@@ -1184,6 +1449,48 @@ async fn install_phase() -> Result<Phase, String> {
         );
     }
 
+    // ---- cycle preflights (orchestrator self + target ledger) ----
+    //
+    // Everything from here on is destructive; running out of cycles mid-
+    // import would stall the migration with the ledger paused and partially
+    // imported (recoverable via reset_failed/reconciliation, but avoidable).
+    // (a) The orchestrator itself must have comfortable messaging headroom.
+    // (b) The ledger canister must hold enough cycles for its first archive
+    //     auto-spawn post-migration (it pays cycles_for_archive_creation
+    //     from its OWN balance) plus a margin.
+    const ORCH_MIN_CYCLES: u128 = 1_000_000_000_000; // 1 T
+    let self_cycles = ic_cdk::api::canister_balance128();
+    if self_cycles < ORCH_MIN_CYCLES {
+        return fail(
+            "Installing",
+            format!(
+                "orchestrator has only {self_cycles} cycles, below the {ORCH_MIN_CYCLES} \
+                 floor. Top up the orchestrator before the destructive install."
+            ),
+        );
+    }
+    let (ledger_status,) = ic_cdk::api::management_canister::main::canister_status(
+        ic_cdk::api::management_canister::main::CanisterIdRecord { canister_id: source },
+    )
+    .await
+    .map_err(|(c, m)| format!("ledger canister_status failed (retryable): {c:?} {m}"))?;
+    let ledger_cycles: u128 = ledger_status.cycles.0.to_str_radix(10).parse().unwrap_or(0);
+    let ledger_floor: u128 = template
+        .archive_options
+        .cycles_for_archive_creation
+        .unwrap_or(0) as u128
+        + 1_000_000_000_000; // archive spawn + 1 T margin
+    if ledger_cycles < ledger_floor {
+        return fail(
+            "Installing",
+            format!(
+                "ledger canister {source} has {ledger_cycles} cycles, below the \
+                 {ledger_floor} floor (cycles_for_archive_creation + 1T margin). \
+                 Top it up (`dfx canister deposit-cycles`) before installing."
+            ),
+        );
+    }
+
     // ---- block-index-continuity splice ----
     //
     // If the bridge is configured AND populated, hand the rust ledger an
@@ -1279,7 +1586,10 @@ async fn install_phase() -> Result<Phase, String> {
             });
             Ok(with_state(|s| s.phase.clone()))
         }
-        Err((code, msg)) => fail("Installing", format!("install_code failed: {code:?} {msg}")),
+        // Transport-level failure: retryable. Reinstall is idempotent and no
+        // import has happened yet — even if this attempt actually committed,
+        // re-running it just reinstalls the same empty+paused ledger.
+        Err((code, msg)) => Err(format!("install_code failed (retryable): {code:?} {msg}")),
     }
 }
 
@@ -1317,6 +1627,56 @@ async fn import_phase() -> Result<Phase, String> {
     });
 
     let total_rows = snapshot.len() as u64;
+
+    // ---- reconcile against the ledger (exactly-once import) ----
+    //
+    // Each import_balances entry emits exactly one mint block, and batches
+    // are atomic on the ledger side (mid-batch failures trap → full batch
+    // rollback). So the number of rows the ledger has actually committed is
+    // `get_total_tx - base`, where base is the pre-import chain length (N
+    // with the bridge splice, 0 without). Adopting that as batch_offset
+    // heals every failure mode — including the "batch committed but the
+    // reply was lost" case, where a naive retry from the stale offset would
+    // re-mint the batch (fresh created_at_time ⇒ no dedup ⇒ double-mint ⇒
+    // finalize_migration permanently failing its supply gate).
+    let base = with_state(|s| s.bridge_chain_cutoff.clone()).unwrap_or_else(|| Nat::from(0u64));
+    let (chain_len,): (Nat,) = ic_cdk::call(source, "get_total_tx", ())
+        .await
+        .map_err(|(c, m)| format!("get_total_tx on new ledger failed (retryable): {c:?} {m}"))?;
+    if chain_len < base {
+        return fail(
+            "Importing",
+            format!("ledger chain length {chain_len} < expected base {base}"),
+        );
+    }
+    let committed_rows = nat_to_u64_or_fail(&(chain_len.clone() - base.clone()))?;
+    if committed_rows > total_rows {
+        return fail(
+            "Importing",
+            format!(
+                "ledger has {committed_rows} minted rows but the snapshot only \
+                 holds {total_rows} — more mints than we ever sent"
+            ),
+        );
+    }
+    if committed_rows != batch_offset {
+        log(format!(
+            "import_phase: reconciled batch_offset {batch_offset} -> {committed_rows} \
+             from ledger chain length (base={base})"
+        ));
+        batch_offset = committed_rows;
+        imported_so_far = snapshot[..batch_offset as usize]
+            .iter()
+            .map(|(_, n)| n.clone())
+            .fold(Nat::from(0u64), |acc, n| acc + n);
+        with_state_mut(|s| {
+            s.phase = Phase::Importing {
+                batch_offset,
+                imported_so_far: imported_so_far.clone(),
+            }
+        });
+    }
+
     if batch_offset >= total_rows {
         log("import_phase: all batches already imported; transitioning to Finalizing");
         with_state_mut(|s| s.phase = Phase::Finalizing);
@@ -1341,6 +1701,15 @@ async fn import_phase() -> Result<Phase, String> {
                 batch_offset += batch_rows;
                 imported_so_far += batch_sum;
                 batches_done_this_round += 1;
+                // Persist after EVERY batch so a transport failure on the
+                // next one can't roll the counter back past committed work.
+                let imp = imported_so_far.clone();
+                with_state_mut(|s| {
+                    s.phase = Phase::Importing {
+                        batch_offset,
+                        imported_so_far: imp,
+                    }
+                });
             }
             Ok((RustResult::Err(e),)) => {
                 return fail(
@@ -1348,11 +1717,12 @@ async fn import_phase() -> Result<Phase, String> {
                     format!("ledger.import_balances returned Err: {e}"),
                 );
             }
+            // Transport-level failure: retryable — the reconciliation at the
+            // top of this function re-derives the true offset next round.
             Err((code, msg)) => {
-                return fail(
-                    "Importing",
-                    format!("import_balances call failed: {code:?} {msg}"),
-                );
+                return Err(format!(
+                    "import_balances call failed (retryable): {code:?} {msg}"
+                ));
             }
         }
     }
@@ -1384,6 +1754,21 @@ async fn import_phase() -> Result<Phase, String> {
 async fn finalize_phase() -> Result<Phase, String> {
     log("finalize_phase: calling new ledger's finalize_migration");
     let source = with_state(|s| s.init.source_canister_id);
+
+    // Retry-safety: if a previous finalize committed but its reply was lost,
+    // the ledger is already Locked and a re-send returns Err("not in Loading
+    // phase"). Check the ledger's own migration_phase first — Locked means
+    // finalize already happened; just move on.
+    let (ledger_phase,): (LedgerMigrationPhase,) =
+        ic_cdk::call(source, "migration_phase", ())
+            .await
+            .map_err(|(c, m)| format!("migration_phase query failed (retryable): {c:?} {m}"))?;
+    if ledger_phase == LedgerMigrationPhase::Locked {
+        log("finalize_phase: ledger already Locked; transitioning to Verifying");
+        with_state_mut(|s| s.phase = Phase::Verifying { sampled: 0, mismatches: 0 });
+        return Ok(with_state(|s| s.phase.clone()));
+    }
+
     let call_result: Result<(RustResult,), _> =
         ic_cdk::call(source, "finalize_migration", ()).await;
     match call_result {
@@ -1395,13 +1780,15 @@ async fn finalize_phase() -> Result<Phase, String> {
             });
             Ok(with_state(|s| s.phase.clone()))
         }
+        // Logical rejection (supply-gate mismatch etc.) — genuinely fatal.
         Ok((RustResult::Err(e),)) => {
             fail("Finalizing", format!("ledger.finalize_migration returned Err: {e}"))
         }
-        Err((code, msg)) => fail(
-            "Finalizing",
-            format!("finalize_migration call failed: {code:?} {msg}"),
-        ),
+        // Transport-level failure: retryable — the Locked check above makes
+        // the retry safe even if this attempt actually committed.
+        Err((code, msg)) => Err(format!(
+            "finalize_migration call failed (retryable): {code:?} {msg}"
+        )),
     }
 }
 
@@ -1494,11 +1881,11 @@ async fn verify_phase() -> Result<Phase, String> {
                     reply.log_length
                 ));
             }
+            // Transport-level failure: retryable (verify is read-only).
             Err((code, msg)) => {
-                return fail(
-                    "Verifying",
-                    format!("icrc3_get_blocks failed: {code:?} {msg}"),
-                );
+                return Err(format!(
+                    "icrc3_get_blocks failed (retryable): {code:?} {msg}"
+                ));
             }
         }
     }
