@@ -195,6 +195,12 @@ enum LedgerMigrationPhase {
     Locked,
 }
 
+// The motoko ledger's `get_archive` returns a candid SERVICE reference
+// (actor type). candid's raw `Service` struct refuses direct use — the
+// `define_service!` wrapper carries a proper (empty ⇒ width-subtyping
+// accepts any) service type for decoding.
+candid::define_service!(LegacyArchiveRef : {});
+
 /// Mirrors `ExternalArchiveEntry` in the patched rust ledger
 /// (`rs/ledger_suite/icrc1/ledger/src/lib.rs`). Spliced into
 /// `TargetInitArgs.external_archives` so the rust ledger pre-seeds its
@@ -841,9 +847,14 @@ async fn set_readonly_phase() -> Result<Phase, String> {
         let (k,): (Nat,) = ic_cdk::call(source, "get_archive_stored_txs", ())
             .await
             .map_err(|(c, m)| format!("get_archive_stored_txs call failed: {c:?} {m}"))?;
-        let (legacy_archive,): (Principal,) = ic_cdk::call(source, "get_archive", ())
-            .await
-            .map_err(|(c, m)| format!("get_archive call failed: {c:?} {m}"))?;
+        // The real motoko ledger returns a candid SERVICE reference (actor
+        // type), not a bare principal — decode via the define_service!
+        // wrapper (the truthful mock now returns a service type too).
+        let (legacy_archive_svc,): (LegacyArchiveRef,) =
+            ic_cdk::call(source, "get_archive", ())
+                .await
+                .map_err(|(c, m)| format!("get_archive call failed: {c:?} {m}"))?;
+        let legacy_archive: Principal = legacy_archive_svc.0.principal;
         if k > n {
             return fail(
                 "SettingReadonly",

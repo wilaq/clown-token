@@ -59,7 +59,12 @@ shared (_install) persistent actor class MockSource(
 
     public shared query func get_total_tx() : async Nat { TOTAL_TX };
     public shared query func get_archive_stored_txs() : async Nat { UNARCHIVED_FIRST };
-    public shared query func get_archive() : async Principal { LEGACY_ARCHIVE };
+    // Truthful to the real ledger: get_archive returns a SERVICE reference
+    // (motoko actor type), not a bare principal — the orchestrator decodes
+    // it as candid::types::reference::Service.
+    public shared query func get_archive() : async actor {} {
+        actor (Principal.toText(LEGACY_ARCHIVE)) : actor {};
+    };
 
     public shared query func get_transactions(req : T.GetTransactionsRequest) : async T.GetTransactionsResponse {
         // The orchestrator only ever queries [UNARCHIVED_FIRST, TOTAL_TX). For

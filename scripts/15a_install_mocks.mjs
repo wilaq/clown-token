@@ -253,7 +253,7 @@ async function main() {
   const sourceIdl = ({ IDL }) => IDL.Service({
     get_total_tx: IDL.Func([], [IDL.Nat], ["query"]),
     get_archive_stored_txs: IDL.Func([], [IDL.Nat], ["query"]),
-    get_archive: IDL.Func([], [IDL.Principal], ["query"]),
+    get_archive: IDL.Func([], [IDL.Service({})], ["query"]),
     icrc1_total_supply: IDL.Func([], [IDL.Nat], ["query"]),
     count_balances: IDL.Func([], [IDL.Nat], ["query"]),
   });
