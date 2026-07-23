@@ -31,6 +31,17 @@ if [[ ! -f "$PATCH_FILE" ]]; then
   exit 1
 fi
 
+# Reuse the vendored, E2E-validated artifact unless FORCE_REBUILD=1. A from-
+# scratch rebuild is NOT fully scripted: the committed patch carries a
+# "Binary files differ" stub for ic-icrc1-archive.wasm.gz (the archive node
+# wasm with icrc3_get_blocks exported), which `git apply` cannot materialize —
+# it must be rebuilt and re-embedded per RUST_CUSTOM_QUERIES_PATCH.md
+# ("CRITICAL — rebuild the archive canister wasm FIRST").
+if [[ -f "$OUT" && "${FORCE_REBUILD:-0}" != "1" ]]; then
+  echo "[00c] $OUT exists ($(du -h "$OUT" | cut -f1), sha256 $(sha256sum "$OUT" | cut -c1-16)…) — skipping build (FORCE_REBUILD=1 to rebuild; see RUST_CUSTOM_QUERIES_PATCH.md for the archive-wasm re-embed step)"
+  exit 0
+fi
+
 # 1) Clone (idempotent: reuse the dir if it's already at the right tag).
 if [[ -d "$CLONE_DIR/.git" ]]; then
   CURRENT_HEAD=$(git -C "$CLONE_DIR" rev-parse HEAD)

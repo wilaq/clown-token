@@ -28,11 +28,12 @@ echo "==================== STEP B: seed original + load txs ==============="
 # 08 leaves the toolchain on 0.16.1's forwarding; ensure the default modern dfx
 # is active for the replica that runs both wasms.
 ln -sf /home/d/.local/share/dfx/versions/0.30.2/dfx /home/d/.local/share/dfx/bin/dfx
-# N_TXS default 2200: crosses the 2000-tx auto-archive threshold so the
-# original ledger spawns its real archive during seeding, leaving ~200 txs
-# buffered — the 10b flush_archive gate then exercises the mainnet-faithful
-# "append remaining buffer to EXISTING archive" happy path.
-export N_TXS="${N_TXS:-2200}"
+# N_TXS default 1900: stays UNDER the 2000-tx auto-archive threshold — the
+# ORIGINAL wasm's archive-creation constant (200 B cycles) predates the 500 B
+# canister-creation fee, so crossing it under the original wasm always fails
+# on modern replicas. 10b crosses the threshold AFTER the upgrade instead
+# (endpoints wasm, bumped constant), then exercises the flush happy path.
+export N_TXS="${N_TXS:-1900}"
 bash scripts/09_seed_original.sh
 
 echo "==================== STEP C: classic->classic upgrade (HARD GATE) ==="
@@ -46,6 +47,10 @@ if ! node scripts/10b_verify_upgrade.mjs; then
   exit 1
 fi
 echo "[rehearsal] upgrade gate PASSED — state preserved across classic->classic"
+# 10b crossed the auto-archive threshold (post-upgrade transfers) and froze +
+# flushed the ledger; re-snapshot so step D's verifier compares against the
+# authoritative FROZEN balances, not the pre-crossing ones.
+node scripts/10a_snapshot_pre_upgrade.mjs
 
 echo "============= STEP C2: independent audit exports (cross-check) ======="
 # Two audit identities (set as exporters by 10c) each pull a paginated balance

@@ -58,7 +58,7 @@ async function main() {
 
   if (callResult !== "ok") {
     report.checks.upgrade_call = false;
-    writeFileSync("out/upgrade_report.json", JSON.stringify(report, null, 2));
+    writeFileSync("out/upgrade_report.json", JSON.stringify(report, (_k, v) => (typeof v === "bigint" ? v.toString() : v), 2));
     log(`[upgrade] FAIL: upgrade call itself failed (classic->classic rejected). HARD GATE.`);
     process.exit(1);
   }
@@ -109,6 +109,48 @@ async function main() {
   //   c) flush is idempotent (second call is an ok no-op).
   // The ledger is left FROZEN — mainnet-faithful order (freeze → flush →
   // export → migrate); the orchestrator's own set_readonly(true) is idempotent.
+  //
+  // Precondition for (b): an archive must EXIST (mainnet: tgok4 with 234k
+  // txs). The seed stays under the 2000-tx auto-archive threshold because the
+  // ORIGINAL wasm's creation constant (200 B cycles) predates the 500 B
+  // canister-creation fee and always fails on modern replicas. So we cross
+  // the threshold HERE, post-upgrade, under the endpoints wasm (whose
+  // creation constant is bumped to 1 T — dead code on mainnet): transfer
+  // until total_tx >= 2005, which fires the auto-archive at 2000 and leaves
+  // a small live buffer for the flush to drain.
+  const txIdl = ({ IDL }) => {
+    const Sub = IDL.Vec(IDL.Nat8);
+    const Account = IDL.Record({ owner: IDL.Principal, subaccount: IDL.Opt(Sub) });
+    return IDL.Service({
+      icrc1_transfer: IDL.Func(
+        [IDL.Record({
+          from_subaccount: IDL.Opt(Sub), to: Account, amount: IDL.Nat,
+          fee: IDL.Opt(IDL.Nat), memo: IDL.Opt(IDL.Vec(IDL.Nat8)), created_at_time: IDL.Opt(IDL.Nat64),
+        })],
+        [IDL.Variant({ Ok: IDL.Nat, Err: IDL.Reserved })],
+        [],
+      ),
+    });
+  };
+  const minterTx = Actor.createActor(txIdl, { agent: await localAgent(id), canisterId });
+  const alicePrin = loadDfxIdentity("alice").getPrincipal();
+  let totalNow = await ledger.get_total_tx();
+  const CROSS_TARGET = 2005n;
+  if (totalNow < CROSS_TARGET) {
+    log(`[upgrade] crossing the auto-archive threshold: total_tx=${totalNow} -> ${CROSS_TARGET}`);
+    while (totalNow < CROSS_TARGET) {
+      const r = await minterTx.icrc1_transfer({
+        from_subaccount: [], to: { owner: alicePrin, subaccount: [] },
+        amount: 100_000n, fee: [], memo: [], created_at_time: [],
+      });
+      if (!("Ok" in r)) throw new Error(`threshold-crossing transfer failed: ${JSON.stringify(r)}`);
+      totalNow = await ledger.get_total_tx();
+    }
+  }
+  const storedPreFlush = await ledger.get_archive_stored_txs();
+  report.archive_stored_pre_flush = storedPreFlush.toString();
+  report.checks.auto_archive_fired = storedPreFlush > 0n && storedPreFlush < totalNow;
+
   const controllerLedger = Actor.createActor(newIdl, {
     agent: await localAgent(loadDfxIdentity("default")),
     canisterId,
@@ -137,12 +179,13 @@ async function main() {
     report.checks.is_readonly_false &&
     report.checks.migration_controller_set &&
     report.checks.pause_authorized_set &&
+    report.checks.auto_archive_fired &&
     report.checks.flush_refused_while_live &&
     report.checks.set_readonly_ok &&
     report.checks.flush_ok &&
     report.checks.flush_idempotent;
 
-  writeFileSync("out/upgrade_report.json", JSON.stringify(report, null, 2));
+  writeFileSync("out/upgrade_report.json", JSON.stringify(report, (_k, v) => (typeof v === "bigint" ? v.toString() : v), 2));
   log(`-> out/upgrade_report.json`);
   console.log(`[upgrade] ${report.state_preserved ? "PASS" : "FAIL"} ` +
     `supply=${report.checks.supply_preserved} balances=${report.checks.balances_preserved} ` +
