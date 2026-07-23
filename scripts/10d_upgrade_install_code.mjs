@@ -10,11 +10,16 @@
 // classic->classic: same persistence format, so default upgrade behaviour
 // (preserve stable memory, replace main memory) is exactly right.
 //
-// Reads:
-//   UPGRADE_WASM         wasm to install   (default rehearsal/icrc1-endpoints.wasm)
-//   out/upgrade_args.hex  encoded TokenInitArgs w/ migration_controller (from 10c)
-// Must run as a controller of the canister (the default dfx identity, which
-// created it in scripts/09).
+// Reads (env):
+//   UPGRADE_WASM   wasm to install            (default rehearsal/icrc1-endpoints.wasm)
+//   UPGRADE_ARGS   hex-encoded TokenInitArgs  (default out/upgrade_args.hex, from 10c)
+//   IDENTITY       dfx identity name          (default "default")
+//   CANISTER_ID_ICRC1 / DFX_NETWORK / IC_HOST — see lib/agent.mjs; a mainnet
+//   run is e.g.:
+//     DFX_NETWORK=ic IDENTITY=launch CANISTER_ID_ICRC1=iwv6l-6iaaa-aaaal-ajjjq-cai \
+//     UPGRADE_WASM=rehearsal/endpoints-src/clown-migration-endpoints.wasm \
+//     UPGRADE_ARGS=rehearsal/endpoints-src/upgrade_args.hex node scripts/10d_upgrade_install_code.mjs
+// Must run as a controller of the canister.
 
 import { getManagementCanister } from "@dfinity/agent";
 import { localAgent, loadDfxIdentity, dfxCanisterId } from "./lib/agent.mjs";
@@ -23,13 +28,14 @@ import { readFileSync } from "node:fs";
 
 async function main() {
   const wasmPath = process.env.UPGRADE_WASM || "rehearsal/icrc1-endpoints.wasm";
-  const id = loadDfxIdentity("default");
-  const canisterId = dfxCanisterId("icrc1", "local");
+  const argsPath = process.env.UPGRADE_ARGS || "out/upgrade_args.hex";
+  const id = loadDfxIdentity(process.env.IDENTITY || "default");
+  const canisterId = dfxCanisterId("icrc1");
   const agent = await localAgent(id);
   const mgmt = getManagementCanister({ agent });
 
   const wasm = new Uint8Array(readFileSync(wasmPath));
-  const arg = new Uint8Array(Buffer.from(readFileSync("out/upgrade_args.hex", "utf8").trim(), "hex"));
+  const arg = new Uint8Array(Buffer.from(readFileSync(argsPath, "utf8").trim(), "hex"));
   log(`install_code upgrade: canister=${canisterId.toText()} wasm=${wasmPath} (${wasm.length}B) ` +
       `arg=${arg.length}B controller=${id.getPrincipal().toText()}`);
 

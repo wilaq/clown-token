@@ -26,8 +26,18 @@ import { log } from "./lib/io.mjs";
 
 // Knob defaults match the approved plan ("rehearsal" column in
 // .claude/plans/had-this-convo-with-lucky-fog.md).
-const ARCHIVED_TXS = parseInt(process.env.ARCHIVED_TXS || "2500", 10); // K
+const ARCHIVED_TXS = parseInt(process.env.ARCHIVED_TXS || "4501", 10); // K (ledger's archived count, INCLUDING the lost prefix)
 const BUFFERED_TXS = parseInt(process.env.BUFFERED_TXS || "500", 10);  // N-K
+// Truthful-mainnet layout (measured 2026-07-23): the archive is POSITION-
+// indexed and global txs [0, POSITION_OFFSET-1] exist in NO canister (lost
+// to an abandoned first archive). The mock archive therefore holds only
+// K - POSITION_OFFSET txs, at positions [0, K-POSITION_OFFSET), carrying
+// global ids [POSITION_OFFSET, K).
+const POSITION_OFFSET = parseInt(process.env.POSITION_OFFSET || "2001", 10);
+if (POSITION_OFFSET >= ARCHIVED_TXS) {
+  console.error(`POSITION_OFFSET (${POSITION_OFFSET}) must be < ARCHIVED_TXS (${ARCHIVED_TXS})`);
+  process.exit(1);
+}
 const HOLDERS = parseInt(process.env.HOLDERS || "60", 10);
 const SYMBOL = process.env.TOKEN_SYMBOL || "CLOWN";
 const NAME = process.env.TOKEN_NAME || "Insane Clown Protocol";
@@ -167,10 +177,12 @@ async function main() {
     }
   }
 
-  // ----- 1) install mock_tgok4_archive with ARCHIVED_TXS synthetic txs ----
-  log(`generating ${ARCHIVED_TXS} archive txs ...`);
+  // ----- 1) install mock_tgok4_archive: positions [0, K-OFFSET) holding
+  // global ids [OFFSET, K) — the truthful mainnet layout (hole below OFFSET).
+  const archiveHeld = ARCHIVED_TXS - POSITION_OFFSET;
+  log(`generating ${archiveHeld} archive txs (global ids [${POSITION_OFFSET}, ${ARCHIVED_TXS}); hole [0, ${POSITION_OFFSET}))`);
   const archiveTxs = [];
-  for (let i = 0; i < ARCHIVED_TXS; i++) archiveTxs.push(syntheticTx(i));
+  for (let i = POSITION_OFFSET; i < ARCHIVED_TXS; i++) archiveTxs.push(syntheticTx(i));
   // Create + install
   try {
     execSync(`dfx canister create mock_tgok4_archive --no-wallet`, { stdio: "inherit" });
@@ -260,7 +272,7 @@ async function main() {
   log(`source.get_archive = ${sArch.toText()}`);
   log(`source.icrc1_total_supply = ${sSupply}`);
   log(`source.count_balances = ${sHolders}`);
-  if (aTotal !== BigInt(ARCHIVED_TXS)) throw new Error(`archive count mismatch: ${aTotal} vs ${ARCHIVED_TXS}`);
+  if (aTotal !== BigInt(ARCHIVED_TXS - POSITION_OFFSET)) throw new Error(`archive count mismatch: ${aTotal} vs ${ARCHIVED_TXS - POSITION_OFFSET}`);
   if (sTotal !== BigInt(totalTx)) throw new Error(`source total_tx mismatch: ${sTotal} vs ${totalTx}`);
   if (sStored !== BigInt(ARCHIVED_TXS)) throw new Error(`source archive_stored_txs mismatch: ${sStored} vs ${ARCHIVED_TXS}`);
   if (sArch.toText() !== archiveId.toText()) throw new Error(`source.get_archive mismatch`);
@@ -270,6 +282,8 @@ async function main() {
     "out/synthetic_rehearsal.json",
     JSON.stringify({
       archived_txs: ARCHIVED_TXS,
+      position_offset: POSITION_OFFSET,
+      archive_held_txs: ARCHIVED_TXS - POSITION_OFFSET,
       buffered_txs: BUFFERED_TXS,
       total_tx: totalTx,
       holders: HOLDERS,

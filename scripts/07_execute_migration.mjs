@@ -26,14 +26,25 @@ function activeDfxIdentity() {
 }
 
 const POLL_INTERVAL_MS = parseInt(process.env.POLL_INTERVAL_MS || "2000", 10);
+// How many consecutive retryable errors before giving up. Transient
+// inter-canister failures are expected on mainnet; the orchestrator keeps its
+// phase on those, so re-invoking resumes exactly where it left off.
+const MAX_RETRIES = parseInt(process.env.MAX_RETRIES || "20", 10);
+const RETRY_DELAY_MS = parseInt(process.env.RETRY_DELAY_MS || "3000", 10);
 
-// Orchestrator candid surface (subset).
+// Orchestrator candid surface (subset). Phase MUST list every variant the
+// canister can return — a missing one makes candid decode throw and blinds
+// the operator during exactly the phases that take longest.
 const orchestratorIdl = ({ IDL }) => {
   const Phase = IDL.Variant({
     Idle: IDL.Null,
     SettingReadonly: IDL.Null,
+    Bridging: IDL.Record({ fetched: IDL.Nat64 }),
+    BridgePulling: IDL.Record({ pulled: IDL.Nat64 }),
     Snapshotting: IDL.Record({ offset: IDL.Nat64, rows_so_far: IDL.Nat64 }),
     Installing: IDL.Null,
+    Importing: IDL.Record({ batch_offset: IDL.Nat64, imported_so_far: IDL.Nat }),
+    Finalizing: IDL.Null,
     Verifying: IDL.Record({ sampled: IDL.Nat64, mismatches: IDL.Nat64 }),
     Done: IDL.Record({
       snapshot_supply: IDL.Nat,
@@ -50,7 +61,10 @@ const orchestratorIdl = ({ IDL }) => {
   });
   return IDL.Service({
     get_status: IDL.Func([], [Status], ["query"]),
+    execute_phase: IDL.Func([], [IDL.Variant({ Ok: Phase, Err: IDL.Text })], []),
     execute_all: IDL.Func([], [IDL.Variant({ Ok: Status, Err: IDL.Text })], []),
+    reset_failed: IDL.Func([], [IDL.Variant({ Ok: Phase, Err: IDL.Text })], []),
+    force_unlock: IDL.Func([], [IDL.Variant({ Ok: IDL.Null, Err: IDL.Text })], []),
     abort_and_restore_source: IDL.Func([], [IDL.Variant({ Ok: IDL.Null, Err: IDL.Text })], []),
   });
 };
@@ -59,10 +73,10 @@ async function main() {
   // Use the currently-active dfx identity — same principal that ran
   // `dfx canister create migration_orchestrator`, i.e. the one in the
   // orchestrator's controllers list.
-  const identityName = activeDfxIdentity();
+  const identityName = process.env.IDENTITY || activeDfxIdentity();
   log(`using dfx identity: ${identityName}`);
   const identity = loadDfxIdentity(identityName);
-  const orchestratorId = dfxCanisterId("migration_orchestrator", "local");
+  const orchestratorId = dfxCanisterId("migration_orchestrator");
   const agent = await localAgent(identity);
   const orch = Actor.createActor(orchestratorIdl, { agent, canisterId: orchestratorId });
 
@@ -72,43 +86,56 @@ async function main() {
   let status = await orch.get_status();
   log(`start: phase=${phaseTag(status.phase)} holders=${status.holders_snapshotted}`);
 
-  // Fire execute_all asynchronously (it can take a while; we'll poll status meanwhile).
-  const execPromise = orch.execute_all();
-
-  // Poll status every POLL_INTERVAL_MS until execute_all resolves.
-  let polling = true;
-  const poll = (async () => {
-    while (polling) {
-      try {
-        const s = await orch.get_status();
-        log(`phase=${phaseTag(s.phase)} holders=${s.holders_snapshotted} last="${s.last_log}"`);
-      } catch (e) {
-        log(`(poll err: ${e?.message || e})`);
-      }
-      await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
+  // Drive execute_phase in a loop — one bounded, idempotent step per ingress
+  // call — instead of one giant execute_all ingress whose client-side polling
+  // window can expire while the canister keeps running. Retryable errors
+  // (transport failures; the orchestrator preserves its phase on those) are
+  // retried with a delay, up to MAX_RETRIES consecutive times.
+  let retries = 0;
+  while (true) {
+    let result;
+    try {
+      result = await orch.execute_phase();
+    } catch (e) {
+      retries++;
+      log(`execute_phase threw (${retries}/${MAX_RETRIES}): ${e?.message || e}`);
+      if (retries >= MAX_RETRIES) break;
+      await new Promise((r) => setTimeout(r, RETRY_DELAY_MS));
+      continue;
     }
-  })();
-
-  let result;
-  try {
-    result = await execPromise;
-  } finally {
-    polling = false;
-    await poll;
+    if ("Err" in result) {
+      const msg = result.Err;
+      if (msg.includes("(retryable)") || msg.includes("already in flight")) {
+        retries++;
+        log(`retryable (${retries}/${MAX_RETRIES}): ${msg}`);
+        if (retries >= MAX_RETRIES) break;
+        await new Promise((r) => setTimeout(r, RETRY_DELAY_MS));
+        continue;
+      }
+      log(`FAIL: ${msg}`);
+      status = await orch.get_status();
+      writeFileSync("out/orchestrated_status.json", stringify(status));
+      process.exit(1);
+    }
+    retries = 0;
+    const phase = result.Ok;
+    log(`phase=${phaseTag(phase)}`);
+    if ("Done" in phase || "Failed" in phase) break;
+    await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
   }
 
   status = await orch.get_status();
   writeFileSync("out/orchestrated_status.json", stringify(status));
   log(`-> out/orchestrated_status.json`);
 
-  if ("Err" in result) {
-    log(`FAIL: ${result.Err}`);
+  const phase = status.phase;
+  if ("Failed" in phase) {
+    log(`FAIL @ ${phase.Failed.stage}: ${phase.Failed.error}`);
+    log(`(after fixing the cause: reset_failed() on the orchestrator resumes the phase)`);
     process.exit(1);
   }
-
-  const phase = status.phase;
   if (!("Done" in phase)) {
-    log(`unexpected terminal phase: ${phaseTag(phase)}`);
+    log(`unexpected terminal phase: ${phaseTag(phase)} (retries exhausted?)`);
     process.exit(2);
   }
   const done = phase.Done;

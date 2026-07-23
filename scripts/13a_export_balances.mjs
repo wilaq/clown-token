@@ -53,7 +53,7 @@ function accountKey(acc) {
 async function main() {
   const identity = loadDfxIdentity(IDENTITY);
   const principal = identity.getPrincipal();
-  const canisterId = dfxCanisterId("icrc1", "local");
+  const canisterId = dfxCanisterId("icrc1");
   const ledger = Actor.createActor(idlFactory, { agent: await localAgent(identity), canisterId });
 
   log(`audit export: identity=${IDENTITY} principal=${principal.toText()} page_size=${PAGE_SIZE}`);

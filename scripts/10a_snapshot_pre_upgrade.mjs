@@ -14,7 +14,7 @@ import { writeFileSync } from "node:fs";
 
 async function main() {
   const id = loadDfxIdentity("minter");
-  const canisterId = dfxCanisterId("icrc1", "local");
+  const canisterId = dfxCanisterId("icrc1");
   const ledger = Actor.createActor(idlFactory, { agent: await localAgent(id), canisterId });
 
   const accounts = loadJson("out/pre_upgrade_accounts.json");

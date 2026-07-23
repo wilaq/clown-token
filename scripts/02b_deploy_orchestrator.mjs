@@ -22,6 +22,8 @@ import {
   localAgent,
   loadDfxIdentity,
   dfxCanisterId,
+  dfxNetworkFlag,
+  DFX_NETWORK,
 } from "./lib/agent.mjs";
 import { log } from "./lib/io.mjs";
 import { execSync } from "node:child_process";
@@ -30,7 +32,19 @@ import { readFileSync, writeFileSync, existsSync } from "node:fs";
 // The principal that created (and controls) the orchestrator — the active dfx
 // identity. Must match what 07_execute_migration.mjs calls with.
 function dfxControllerPrincipal() {
-  return Principal.fromText(execSync("dfx identity get-principal", { encoding: "utf8" }).trim());
+  return Principal.fromText(
+    execSync(`dfx identity get-principal ${IDENTITY ? `--identity ${IDENTITY}` : ""}`, { encoding: "utf8" }).trim(),
+  );
+}
+
+// Identity for both the source-ledger queries and the dfx create/install
+// calls. Defaults to the active dfx identity; a mainnet run sets
+// IDENTITY=launch. (The old hardcoded "minter" only existed on rehearsal
+// machines.)
+const IDENTITY = process.env.IDENTITY || "";
+function queryIdentityName() {
+  if (IDENTITY) return IDENTITY;
+  return execSync("dfx identity whoami", { encoding: "utf8" }).trim();
 }
 
 // Map a motoko icrc1_metadata Value variant to the rust MetadataValue variant.
@@ -91,17 +105,17 @@ async function main() {
   }
   log(`target ledger wasm: ${wasmPath}`);
 
-  const minter = loadDfxIdentity("minter");
+  const queryId = loadDfxIdentity(queryIdentityName());
   // SOURCE_CANISTER_NAME lets the synthetic-history rehearsal target a mock
   // (mock_source_clown) instead of the real icrc1 canister. Default keeps the
   // existing flow working untouched.
   const sourceCanisterName = process.env.SOURCE_CANISTER_NAME || "icrc1";
-  const sourceCanisterId = dfxCanisterId(sourceCanisterName, "local");
+  const sourceCanisterId = dfxCanisterId(sourceCanisterName);
 
   // Query the source ledger for its live, authoritative parameters. (D2) We
   // capture symbol/name/fee/decimals and metadata FROM THE SOURCE rather than
   // hardcoding, so the migrated ledger can't silently differ.
-  const agent = await localAgent(minter);
+  const agent = await localAgent(queryId);
   const source = Actor.createActor(clownIdl, { agent, canisterId: sourceCanisterId });
   const expectedSupply = await source.icrc1_total_supply();
   const srcSymbol = process.env.TOKEN_SYMBOL || (await source.icrc1_symbol());
@@ -161,11 +175,11 @@ async function main() {
     // migration flow.
     try {
       execSync(
-        `dfx canister create clown_archive_bridge --no-wallet --with-cycles ${BRIDGE_WITH_CYCLES}`,
+        `dfx canister ${dfxNetworkFlag()} create clown_archive_bridge --no-wallet --with-cycles ${BRIDGE_WITH_CYCLES}`,
         { stdio: "inherit" },
       );
     } catch {}
-    bridgeCanisterId = dfxCanisterId("clown_archive_bridge", "local");
+    bridgeCanisterId = dfxCanisterId("clown_archive_bridge");
     log(`bridge canister id: ${bridgeCanisterId.toText()} (wasm ${bridgeWasmBytes.byteLength} B)`);
   } else {
     log(`bridge: disabled (set WITH_BRIDGE=1 to enable block-index continuity)`);
@@ -264,16 +278,16 @@ async function main() {
   // Deploy: create (idempotent) + install via dfx.
   try {
     execSync(
-      `dfx canister create migration_orchestrator --no-wallet --with-cycles ${WITH_CYCLES}`,
+      `dfx canister ${dfxNetworkFlag()} create migration_orchestrator --no-wallet --with-cycles ${WITH_CYCLES}`,
       { stdio: "inherit" },
     );
   } catch {}
   execSync(
-    `dfx canister install migration_orchestrator --argument-file out/orchestrator_init.hex --argument-type raw --mode reinstall --yes --wasm vendor/migration_orchestrator.wasm.gz`,
+    `dfx canister ${dfxNetworkFlag()} install migration_orchestrator --argument-file out/orchestrator_init.hex --argument-type raw --mode reinstall --yes --wasm vendor/migration_orchestrator.wasm.gz`,
     { stdio: "inherit" },
   );
 
-  const orchId = dfxCanisterId("migration_orchestrator", "local");
+  const orchId = dfxCanisterId("migration_orchestrator");
   log(`migration_orchestrator id: ${orchId.toText()}`);
 
   // Transfer bridge controllership to the orchestrator. The orchestrator
@@ -285,7 +299,7 @@ async function main() {
   if (WITH_BRIDGE && bridgeCanisterId) {
     const dfxPrincipal = dfxControllerPrincipal();
     execSync(
-      `dfx canister update-settings ${bridgeCanisterId.toText()} --add-controller ${orchId.toText()}`,
+      `dfx canister ${dfxNetworkFlag()} update-settings ${bridgeCanisterId.toText()} --add-controller ${orchId.toText()}`,
       { stdio: "inherit" },
     );
     log(

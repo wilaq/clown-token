@@ -28,6 +28,11 @@ echo "==================== STEP B: seed original + load txs ==============="
 # 08 leaves the toolchain on 0.16.1's forwarding; ensure the default modern dfx
 # is active for the replica that runs both wasms.
 ln -sf /home/d/.local/share/dfx/versions/0.30.2/dfx /home/d/.local/share/dfx/bin/dfx
+# N_TXS default 2200: crosses the 2000-tx auto-archive threshold so the
+# original ledger spawns its real archive during seeding, leaving ~200 txs
+# buffered — the 10b flush_archive gate then exercises the mainnet-faithful
+# "append remaining buffer to EXISTING archive" happy path.
+export N_TXS="${N_TXS:-2200}"
 bash scripts/09_seed_original.sh
 
 echo "==================== STEP C: classic->classic upgrade (HARD GATE) ==="
@@ -62,7 +67,7 @@ ARM_CHECKPOINT=1 node scripts/02b_deploy_orchestrator.mjs
 # Drive the migration.
 node scripts/07_execute_migration.mjs
 # Full off-chain verification over every holder.
-node scripts/11_verify_post_migration.mjs
+REHEARSAL=1 node scripts/11_verify_post_migration.mjs
 
 echo ""
 echo "==================== REHEARSAL COMPLETE ============================="

@@ -24,10 +24,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export DFX_WARNING="${DFX_WARNING:--version_check}"
 
-export ARCHIVED_TXS="${ARCHIVED_TXS:-2500}"
+export ARCHIVED_TXS="${ARCHIVED_TXS:-4501}"
 export BUFFERED_TXS="${BUFFERED_TXS:-500}"
 export HOLDERS="${HOLDERS:-60}"
 export TRIGGER_THRESHOLD="${TRIGGER_THRESHOLD:-50}"
+# Truthful-mainnet archive layout: position-indexed with this offset; global
+# txs [0, POSITION_OFFSET) exist nowhere (the measured mainnet hole).
+export POSITION_OFFSET="${POSITION_OFFSET:-2001}"
 
 MOC=/home/d/.cache/dfinity/versions/0.30.2/moc
 mkdir -p .out vendor out
@@ -103,7 +106,10 @@ echo "==================== STEP 6: verify post-migration =======================
 # that and compares each holder against the rust ledger's icrc1_balance_of,
 # then runs the ICRC-3 three-tier walk.
 node scripts/15b_emit_pre_snapshot.mjs
-SOURCE_CANISTER_NAME=mock_source_clown node scripts/11_verify_post_migration.mjs
+# REHEARSAL=1 enables the mutating checks (simulated unpause, real transfer,
+# icrc2 smoke) — required here: the post-unpause transfer is what triggers
+# the rust ledger's archive auto-spawn that the three-tier walk asserts.
+REHEARSAL=1 SOURCE_CANISTER_NAME=mock_source_clown node scripts/11_verify_post_migration.mjs
 
 echo ""
 echo "==================== SYNTHETIC REHEARSAL COMPLETE ============================"

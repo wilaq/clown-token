@@ -141,31 +141,63 @@ const rustIdl = ({ IDL }) => {
   });
 };
 
-async function main() {
+// REHEARSAL=1 enables the MUTATING sections: simulated proposal-#3 unpause,
+// real transfers between rehearsal identities, and the icrc2 approve smoke.
+// WITHOUT it (the mainnet default) this script is strictly READ-ONLY plus
+// two harmless negative probes (an import_balances that must be rejected and
+// a transfer that must bounce off the pause gate). On mainnet, unpausing is
+// its own deliberate operator step — never part of a verifier.
+const REHEARSAL = process.env.REHEARSAL === "1";
+
+// Expected-balance source:
+//   default              out/pre_upgrade_state.json  (rehearsal 10a snapshot;
+//                        owner-only keys)
+//   AUDIT_EXPORT=<path>  a scripts/13a audit export (owner + subaccount rows —
+//                        the mainnet format; exported under the freeze)
+function loadExpectedEntries() {
+  const auditPath = process.env.AUDIT_EXPORT;
+  if (auditPath) {
+    const exp = JSON.parse(readFileSync(auditPath, "utf8"));
+    return exp.entries.map((r) => ({
+      owner: r.owner,
+      subaccount: r.subaccount, // hex string or null
+      expected: r.balance,
+    }));
+  }
   const pre = loadJson("out/pre_upgrade_state.json");
-  const id = loadDfxIdentity("minter");
+  return Object.entries(pre.balances)
+    .filter(([, b]) => b !== "0")
+    .map(([owner, expected]) => ({ owner, subaccount: null, expected }));
+}
+
+function expectedSupplyFromInputs() {
+  const auditPath = process.env.AUDIT_EXPORT;
+  if (auditPath) {
+    const exp = JSON.parse(readFileSync(auditPath, "utf8"));
+    return exp.sum; // Σ balances under the freeze == supply (13a asserts this upstream)
+  }
+  return loadJson("out/pre_upgrade_state.json").total_supply;
+}
+
+async function main() {
+  const id = loadDfxIdentity(process.env.IDENTITY || "minter");
   // SOURCE_CANISTER_NAME defaults to "icrc1" for the existing rehearsal but
   // can be overridden (e.g. "mock_source_clown") for the synthetic-history
   // profile. Matches the override in 02b_deploy_orchestrator.mjs.
   const sourceName = process.env.SOURCE_CANISTER_NAME || "icrc1";
-  const canisterId = dfxCanisterId(sourceName, "local");
+  const canisterId = dfxCanisterId(sourceName);
   const ledger = Actor.createActor(rustIdl, { agent: await localAgent(id), canisterId });
-  // Default identity is a controller of the canister (it created icrc1 in 09)
-  // so it can simulate the SNS / DAO calling set_paused(false) as proposal #3.
-  const controller = Actor.createActor(rustIdl, {
-    agent: await localAgent(loadDfxIdentity("default")),
-    canisterId,
-  });
 
-  const report = { canister_id: canisterId.toText(), checks: {}, mismatches: [] };
+  const report = { canister_id: canisterId.toText(), rehearsal: REHEARSAL, checks: {}, mismatches: [] };
 
-  // 1) every holder balance matches the pre-upgrade snapshot
+  // 1) every holder balance matches the frozen snapshot / audit export
   const pool = createPool(100);
-  const entries = Object.entries(pre.balances).filter(([, b]) => b !== "0");
+  const entries = loadExpectedEntries();
   let checked = 0;
-  await Promise.all(entries.map(([principal, expected]) => pool.run(async () => {
-    const actual = await ledger.icrc1_balance_of({ owner: Principal.fromText(principal), subaccount: [] });
-    if (actual.toString() !== expected) report.mismatches.push({ principal, expected, actual: actual.toString() });
+  await Promise.all(entries.map(({ owner, subaccount, expected }) => pool.run(async () => {
+    const sub = subaccount ? [Array.from(Buffer.from(subaccount, "hex"))] : [];
+    const actual = await ledger.icrc1_balance_of({ owner: Principal.fromText(owner), subaccount: sub });
+    if (actual.toString() !== expected) report.mismatches.push({ owner, subaccount, expected, actual: actual.toString() });
     if (++checked % 100 === 0) log(`[post] verified ${checked}/${entries.length}`);
   })));
   report.holders_checked = entries.length;
@@ -174,7 +206,7 @@ async function main() {
   // 2) supply matches
   const supply = await ledger.icrc1_total_supply();
   report.new_total_supply = supply.toString();
-  report.checks.supply_matches = supply.toString() === pre.total_supply;
+  report.checks.supply_matches = supply.toString() === expectedSupplyFromInputs();
 
   // 3) logo survived
   const metadata = await ledger.icrc1_metadata();
@@ -205,15 +237,16 @@ async function main() {
   }
   report.checks.import_locked = lockedOk;
 
-  // 7) pause gate proof: a transfer while paused must Err with TemporarilyUnavailable.
-  const someHolder = entries.find(([, b]) => BigInt(b) > 1_000_000n);
+  // 7) pause gate proof: a transfer while paused must Err with
+  // TemporarilyUnavailable. Harmless negative probe — the pause gate rejects
+  // before any balance logic runs, so this works with any signer.
   let pauseRejectsTransfer = false;
-  if (someHolder) {
+  {
     try {
-      const minterPrin = id.getPrincipal();
+      const selfPrin = id.getPrincipal();
       const tx = await ledger.icrc1_transfer({
         from_subaccount: [],
-        to: { owner: minterPrin, subaccount: [] },
+        to: { owner: selfPrin, subaccount: [] },
         amount: 1_000n, fee: [], memo: [], created_at_time: [],
       });
       pauseRejectsTransfer = "Err" in tx && "TemporarilyUnavailable" in tx.Err;
@@ -225,6 +258,22 @@ async function main() {
   }
   report.checks.paused_rejects_transfer = pauseRejectsTransfer;
 
+  // ---- MUTATING sections below: rehearsal only. On mainnet, unpausing is a
+  // separate deliberate operator action, never a verifier side-effect. ----
+  if (!REHEARSAL) {
+    log(`[post] REHEARSAL not set — skipping unpause / transfer / icrc2 exercises (read-only mode)`);
+  }
+  if (REHEARSAL) {
+
+  // Rehearsal-only: the "default" identity is a controller of the canister
+  // (it created icrc1 in 09) so it can simulate the SNS / DAO calling
+  // set_paused(false) as proposal #3.
+  const controller = Actor.createActor(rustIdl, {
+    agent: await localAgent(loadDfxIdentity("default")),
+    canisterId,
+  });
+  const someHolder = entries.find((e) => !e.subaccount && BigInt(e.expected) > 1_000_000n);
+
   // 8) simulate SNS proposal #3: controller calls set_paused(false).
   const unpauseResult = await controller.set_paused(false);
   report.unpause_result = unpauseResult;
@@ -234,7 +283,7 @@ async function main() {
   // Pick a holder with enough balance, transfer 1000 units to a known principal.
   let transferAfterUnpauseOk = false;
   if (someHolder && report.checks.unpause_ok) {
-    const [srcPrin] = someHolder;
+    const srcPrin = someHolder.owner;
     const srcIdentity = loadDfxIdentityForPrincipal(srcPrin);
     if (srcIdentity) {
       const srcActor = Actor.createActor(rustIdl, {
@@ -324,6 +373,8 @@ async function main() {
   report.checks.icrc2_allowance_matches = icrc2AllowanceMatches;
   report.icrc2 = icrc2Report;
 
+  } // end REHEARSAL-only mutating sections
+
   // 10) block-index continuity (only if the bridge was wired in 02b).
   //
   // We perform three ICRC-3 reads and one icrc3_get_archives call:
@@ -346,19 +397,33 @@ async function main() {
     log(`[icrc3] bridge wired in deploy (id=${bridgeId}); running three-tier walk`);
     const icrc3Report = { bridge_canister_id: bridgeId };
     try {
-      // -------- check A: read first 5 blocks; all should be bridge-archived
+      // -------- check A: earliest EXISTING blocks come via the bridge.
+      // Mainnet truth: global ids [0, position_offset) are a pre-existing
+      // hole (lost years ago) — the bridge must serve them as EMPTY, and
+      // the first real blocks start at position_offset.
+      const { N, positionOffset } = await readBridgeLayout(await localAgent(id));
+      icrc3Report.derived_N = N.toString();
+      icrc3Report.position_offset = positionOffset.toString();
+
+      if (positionOffset > 0n) {
+        const holeLen = positionOffset < 5n ? positionOffset : 5n;
+        const respHole = await ledger.icrc3_get_blocks([{ start: 0n, length: holeLen }]);
+        const holeBlocks = await walkAndCollect(IDL, await localAgent(id), [{ start: 0n, length: holeLen }], respHole);
+        icrc3Report.hole_probe = { asked: holeLen.toString(), collected: holeBlocks.length };
+        report.checks.icrc3_hole_empty = holeBlocks.length === 0;
+      }
+
+      const firstReal = positionOffset;
       const respFirst = await ledger.icrc3_get_blocks([
-        { start: 0n, length: 5n },
+        { start: firstReal, length: 5n },
       ]);
+      icrc3Report.first5_start = firstReal.toString();
       icrc3Report.first5_log_length = respFirst.log_length.toString();
       icrc3Report.first5_inline_blocks = respFirst.blocks.length;
       icrc3Report.first5_archived_blocks = respFirst.archived_blocks.length;
-      // log_length = N + holders_imported (bridge tier + local mint tier).
-      const N = await readBridgeCutoff(await localAgent(id), respFirst.log_length);
-      icrc3Report.derived_N = N.toString();
 
-      // Walk the callbacks to assemble the actual 5 historical blocks.
-      const first5 = await walkAndCollect(IDL, await localAgent(id), [{ start: 0n, length: 5n }], respFirst);
+      // Walk the callbacks to assemble the actual 5 earliest-real blocks.
+      const first5 = await walkAndCollect(IDL, await localAgent(id), [{ start: firstReal, length: 5n }], respFirst);
       icrc3Report.first5_blocks_collected = first5.length;
       icrc3Report.first5_ids = first5.map((b) => b.id.toString());
       // Each historical block must omit `phash` (no chain crypto across the bridge).
@@ -485,12 +550,13 @@ async function main() {
     JSON.stringify(report, (_k, v) => (typeof v === "bigint" ? v.toString() : v), 2),
   );
   log(`-> out/post_migration_report.json`);
+  const show = (k) => report.checks[k] ?? "skipped";
   console.log(`[post-migration] ${pass ? "PASS" : "FAIL"} ` +
-    `balances=${report.checks.balances_match} supply=${report.checks.supply_matches} ` +
-    `logo=${report.checks.logo_present} icrc3=${report.checks.icrc3_present} ` +
-    `paused=${report.checks.is_paused_true} locked=${report.checks.migration_locked} ` +
-    `import_locked=${report.checks.import_locked} pause_rejects=${report.checks.paused_rejects_transfer} ` +
-    `unpause=${report.checks.unpause_ok} xfer_ok=${report.checks.transfer_after_unpause} ` +
+    `balances=${show("balances_match")} supply=${show("supply_matches")} ` +
+    `logo=${show("logo_present")} icrc3=${show("icrc3_present")} ` +
+    `paused=${show("is_paused_true")} locked=${show("migration_locked")} ` +
+    `import_locked=${show("import_locked")} pause_rejects=${show("paused_rejects_transfer")} ` +
+    `unpause=${show("unpause_ok")} xfer_ok=${show("transfer_after_unpause")} ` +
     `holders=${report.holders_checked} mismatches=${report.mismatches.length}`);
   process.exit(pass ? 0 : 1);
 }
@@ -556,23 +622,23 @@ async function walkAndCollect(IDL, agent, origArgs, resp) {
   return collected;
 }
 
-/// Derive N (the bridge chain cutoff) from the bridge's get_layout(). Pulls
-/// the bridge id from out/orchestrator_deploy.json, queries the bridge, and
-/// returns `last_index + 1`. THROWS on any failure — the caller relies on
-/// N for window centering, and silently substituting `log_length` (which
-/// includes post-N blocks) would mis-target the three-tier walk while
-/// reporting success.
-async function readBridgeCutoff(agent, _fallbackLogLength) {
+/// Derive N (the bridge chain cutoff) + the position offset (start of the
+/// pre-existing hole) from the bridge's get_layout(). Pulls the bridge id
+/// from out/orchestrator_deploy.json. THROWS on any failure — the caller
+/// relies on N for window centering, and silently substituting `log_length`
+/// (which includes post-N blocks) would mis-target the three-tier walk
+/// while reporting success.
+async function readBridgeLayout(agent) {
   const summaryPath = "out/orchestrator_deploy.json";
   if (!existsSync(summaryPath)) {
     throw new Error(
-      `readBridgeCutoff: ${summaryPath} not found — orchestrator was not deployed via 02b in this run`,
+      `readBridgeLayout: ${summaryPath} not found — orchestrator was not deployed via 02b in this run`,
     );
   }
   const summary = JSON.parse(readFileSync(summaryPath, "utf8"));
   if (!summary?.bridge?.bridge_canister_id) {
     throw new Error(
-      `readBridgeCutoff: ${summaryPath} has no bridge.bridge_canister_id — WITH_BRIDGE was not set in 02b`,
+      `readBridgeLayout: ${summaryPath} has no bridge.bridge_canister_id — WITH_BRIDGE was not set in 02b`,
     );
   }
   const bridgeIdl = ({ IDL }) =>
@@ -583,6 +649,10 @@ async function readBridgeCutoff(agent, _fallbackLogLength) {
           IDL.Record({
             legacy_archive_id: IDL.Principal,
             archived_end: IDL.Nat,
+            position_offset: IDL.Nat,
+            legacy_count: IDL.Nat,
+            pulled: IDL.Nat,
+            pull_complete: IDL.Bool,
             unarchived_count: IDL.Nat,
             last_index: IDL.Nat,
           }),
@@ -595,7 +665,13 @@ async function readBridgeCutoff(agent, _fallbackLogLength) {
     canisterId: Principal.fromText(summary.bridge.bridge_canister_id),
   });
   const layout = await bridgeActor.get_layout();
-  return BigInt(layout.last_index) + 1n; // N = last_index + 1
+  if (!layout.pull_complete) {
+    throw new Error(`readBridgeLayout: bridge pull_complete=false (pulled=${layout.pulled}/${layout.legacy_count})`);
+  }
+  return {
+    N: BigInt(layout.last_index) + 1n, // N = last_index + 1
+    positionOffset: BigInt(layout.position_offset),
+  };
 }
 
 // Best-effort reverse lookup of a dfx identity for a principal (so we can
