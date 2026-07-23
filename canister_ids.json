@@ -1,5 +1,9 @@
 {
+  "clown_archive_bridge": {
+    "ic": "iqyih-eiaaa-aaaao-qp75a-cai"
+  },
   "icrc1": {
     "ic": "iwv6l-6iaaa-aaaal-ajjjq-cai"
-  }
+  },
+  "migration_orchestrator": {}
 }
